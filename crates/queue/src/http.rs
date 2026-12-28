@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use crate::config::parse_task_timeout;
 use crate::identity::{IdentityError, require_non_root_task_user};
 use crate::logs;
-use crate::model::public_execution_target;
+use crate::model::{ShareMode, public_execution_target};
 use crate::{Queue, SubmitError, SubmitTask};
 
 fn python_truthy(value: &Value) -> bool {
@@ -119,6 +119,19 @@ fn parse_priority(raw: Option<&Value>) -> Result<i64, String> {
         return Ok(parsed);
     }
     Err(format!("priority 只能是 0（普通）或 1（赶论文）: {value}"))
+}
+
+fn parse_share_mode(raw: Option<&Value>) -> Result<ShareMode, String> {
+    let Some(value) = raw else {
+        return Ok(ShareMode::Exclusive);
+    };
+    if value.is_null() {
+        return Ok(ShareMode::Exclusive);
+    }
+    let Some(text) = value.as_str() else {
+        return Err("share_mode 必须是 exclusive 或 shared".to_string());
+    };
+    ShareMode::parse(text).ok_or_else(|| format!("share_mode 只能是 exclusive 或 shared: {text:?}"))
 }
 
 fn normalize_device_id(value: &Value) -> String {
@@ -447,6 +460,10 @@ impl Queue {
             Ok(value) => value,
             Err(error) => return (400, json!({"error": error})),
         };
+        let share_mode = match parse_share_mode(body.get("share_mode")) {
+            Ok(value) => value,
+            Err(error) => return (400, json!({"error": error})),
+        };
         let request = SubmitTask {
             user_id: user_id.clone(),
             command,
@@ -463,6 +480,7 @@ impl Queue {
             priority,
             command_mode,
             command_argv,
+            share_mode,
             timeout_seconds,
         };
         match self.submit_task(request) {
@@ -486,6 +504,7 @@ impl Queue {
                         "position": position,
                         "queue_position": queue_position,
                         "priority": task_priority,
+                        "share_mode": share_mode.as_str(),
                         "timeout_seconds": timeout_seconds,
                         "effective_timeout_seconds": effective_timeout,
                         "target": public_execution_target(&target),

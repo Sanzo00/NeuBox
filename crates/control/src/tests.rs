@@ -140,18 +140,18 @@ fn history_versions(conn: &Connection) -> Vec<i64> {
 }
 
 #[test]
-fn fresh_migration_reaches_schema_9_and_is_idempotent() {
+fn fresh_migration_reaches_schema_10_and_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("worker.db");
     assert_eq!(schema_status(&database).unwrap().state, "missing");
     let status = migrate_database(&database).unwrap();
     assert_eq!(status.state, "current");
-    assert_eq!(status.current, 9);
-    assert_eq!(status.latest, 9);
+    assert_eq!(status.current, 10);
+    assert_eq!(status.latest, 10);
     assert!(status.pending.is_empty());
     let migrations = discover_migrations().unwrap();
     let conn = Connection::open(&database).unwrap();
-    assert_eq!(history_versions(&conn), (1..=9).collect::<Vec<_>>());
+    assert_eq!(history_versions(&conn), (1..=10).collect::<Vec<_>>());
     let rows: Vec<(i64, String, String, String)> = conn
         .prepare(
             "SELECT version, name, checksum, applied_at FROM schema_migrations ORDER BY version",
@@ -216,7 +216,7 @@ fn v2_upgrade_clamps_priority_and_preserves_legacy_fields() {
     let v2_status = schema_status(&database).unwrap();
     assert_eq!(v2_status.state, "pending");
     assert_eq!(v2_status.current, 2);
-    assert_eq!(v2_status.pending, vec![3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(v2_status.pending, vec![3, 4, 5, 6, 7, 8, 9, 10]);
 
     let conn = Connection::open(&database).unwrap();
     let before_tasks: TaskSnapshot = conn
@@ -232,7 +232,7 @@ fn v2_upgrade_clamps_priority_and_preserves_legacy_fields() {
 
     let status = migrate_database(&database).unwrap();
     assert_eq!(status.state, "current");
-    assert_eq!(status.current, 9);
+    assert_eq!(status.current, 10);
     let conn = Connection::open(&database).unwrap();
     let priorities: Vec<(String, i64)> = conn
         .prepare("SELECT task_id, priority FROM tasks ORDER BY task_id")
@@ -247,6 +247,21 @@ fn v2_upgrade_clamps_priority_and_preserves_legacy_fields() {
             ("v2-priority-five".to_string(), 1),
             ("v2-priority-one".to_string(), 1),
             ("v2-priority-zero".to_string(), 0),
+        ]
+    );
+    let share_modes: Vec<(String, String)> = conn
+        .prepare("SELECT task_id, share_mode FROM tasks ORDER BY task_id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        share_modes,
+        vec![
+            ("v2-priority-five".to_string(), "exclusive".to_string()),
+            ("v2-priority-one".to_string(), "exclusive".to_string()),
+            ("v2-priority-zero".to_string(), "exclusive".to_string()),
         ]
     );
     let after_tasks: TaskSnapshot = conn
@@ -376,7 +391,7 @@ fn failed_migration_rolls_back_then_retry_recovers() {
     drop(conn);
 
     let status = migrate_database(&database).unwrap();
-    assert_eq!(status.current, 9);
+    assert_eq!(status.current, 10);
     let conn = Connection::open(&database).unwrap();
     let priority: i64 = conn
         .query_row(
@@ -405,17 +420,18 @@ fn legacy_v1_database_is_adopted_then_upgraded() {
     assert_eq!(schema_status(&database).unwrap().state, "untracked");
     let status = migrate_database(&database).unwrap();
     assert_eq!(status.state, "current");
-    assert_eq!(status.current, 9);
+    assert_eq!(status.current, 10);
     let conn = Connection::open(&database).unwrap();
-    assert_eq!(history_versions(&conn), (1..=9).collect::<Vec<_>>());
-    let priority: i64 = conn
+    assert_eq!(history_versions(&conn), (1..=10).collect::<Vec<_>>());
+    let (priority, share_mode): (i64, String) = conn
         .query_row(
-            "SELECT priority FROM tasks WHERE task_id='legacy'",
+            "SELECT priority, share_mode FROM tasks WHERE task_id='legacy'",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
     assert_eq!(priority, 0);
+    assert_eq!(share_mode, "exclusive");
 
     let unknown = dir.path().join("unknown.db");
     let conn = Connection::open(&unknown).unwrap();
@@ -581,7 +597,7 @@ fn maintenance_db_commands_and_self_check_use_config_paths() {
         "migrate".to_string(),
     ];
     assert_eq!(maintenance(&args).unwrap(), 0);
-    assert_eq!(schema_status(&database).unwrap().current, 9);
+    assert_eq!(schema_status(&database).unwrap().current, 10);
     let status_args = vec![
         "--config".to_string(),
         cfg_string.clone(),

@@ -38,7 +38,8 @@ impl Harness {
                  user_id TEXT NOT NULL,
                  status TEXT NOT NULL,
                  priority INTEGER DEFAULT 0,
-                 created_at REAL
+                 created_at REAL,
+                 share_mode TEXT NOT NULL DEFAULT 'exclusive'
              );",
         )
         .unwrap();
@@ -102,6 +103,15 @@ impl Harness {
                 "INSERT OR REPLACE INTO tasks (task_id, user_id, status, priority, created_at) \
                  VALUES (?1, ?2, ?3, 0, 42.0)",
                 rusqlite::params![task_id, user_id, status],
+            )
+            .unwrap();
+    }
+
+    fn set_task_share_mode(&self, task_id: &str, share_mode: &str) {
+        self.conn()
+            .execute(
+                "UPDATE tasks SET share_mode=?1 WHERE task_id=?2",
+                rusqlite::params![share_mode, task_id],
             )
             .unwrap();
     }
@@ -346,6 +356,45 @@ fn free_orders_subtracts_and_fails_closed() {
     h.queue_script(&json!({"total": 3, "busy_ids": [0], "devices": []}), false);
     h.conn().execute_batch("DROP TABLE sandboxes").unwrap();
     assert!(devices.free().is_err());
+}
+
+#[test]
+fn free_for_shared_allows_shared_members_but_keeps_exclusive_isolated() {
+    let h = Harness::new();
+    h.set_filter("nvidia[0-9]+");
+    for minor in 0..4 {
+        h.add_card(&format!("nvidia{minor}"), 195, minor);
+    }
+    h.env.set("NEU_BOX_DEVICE_INFO_SCRIPT", "/fake/info");
+    h.add_task("shareda", "alice", "running");
+    h.set_task_share_mode("shareda", "shared");
+    h.add_sandbox("sbx_alice_shareda.slice", &["195:0"]);
+    h.add_task("sharedb", "bob", "running");
+    h.set_task_share_mode("sharedb", "shared");
+    h.add_sandbox("sbx_bob_sharedb.slice", &["195:3"]);
+    h.add_task("exclusive", "carol", "running");
+    h.add_sandbox("sbx_carol_exclusive.slice", &["195:2"]);
+    // Vendor reports cards 0 and 3 busy because our shared tasks are using them.
+    h.queue_script(
+        &json!({"total": 4, "busy_ids": [0, 3], "devices": []}),
+        false,
+    );
+    let devices = h.devices();
+    // Exclusive admission only sees the truly unallocated/unbusy card.
+    assert_eq!(devices.free().unwrap(), vec!["195:1".to_string()]);
+    // Shared admission may join shared-held cards, but not exclusive card 2.
+    h.queue_script(
+        &json!({"total": 4, "busy_ids": [0, 3], "devices": []}),
+        false,
+    );
+    assert_eq!(
+        devices.free_for_shared().unwrap(),
+        vec![
+            "195:0".to_string(),
+            "195:1".to_string(),
+            "195:3".to_string()
+        ]
+    );
 }
 
 #[test]

@@ -23,6 +23,7 @@ pub(crate) struct ResourceOptions {
 pub(crate) struct SubmitOptions {
     pub resource: ResourceOptions,
     pub priority: i64,
+    pub share_mode: String,
     pub timeout: Option<Duration>,
     pub timeout_set: bool,
     pub wait: bool,

@@ -57,7 +57,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     effective_timeout_seconds REAL,
     execution_started_at REAL,
     deadline_at REAL,
-    timeout_metadata_version INTEGER NOT NULL DEFAULT 0
+    timeout_metadata_version INTEGER NOT NULL DEFAULT 0,
+    share_mode TEXT NOT NULL DEFAULT 'exclusive'
+        CHECK (share_mode IN ('exclusive', 'shared'))
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(user_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
@@ -144,6 +146,7 @@ const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
             "execution_started_at",
             "deadline_at",
             "timeout_metadata_version",
+            "share_mode",
         ],
     ),
     (

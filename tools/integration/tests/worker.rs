@@ -20,14 +20,14 @@ fn health_tracks_live_schema_and_serve_rejects_pending_history() {
             .busy_timeout(Duration::from_secs(5))
             .expect("set sqlite busy timeout");
         let deleted = connection
-            .execute("DELETE FROM schema_migrations WHERE version = 9", [])
+            .execute("DELETE FROM schema_migrations WHERE version = 10", [])
             .expect("delete migration ledger row");
         assert_eq!(deleted, 1);
     }
     let response = node.request("GET", "/healthz", None);
     assert_eq!(response.status, 503, "{}", response.body);
     let health = response.json();
-    assert_eq!(health["schema_version"], json!(8));
+    assert_eq!(health["schema_version"], json!(9));
 
     let start = node.run_daemon_without_config(&[
         "--test-root",
@@ -52,7 +52,7 @@ fn maintenance_and_validation() {
             health["api_version"].clone(),
             health["schema_version"].clone()
         ),
-        (json!(2), json!(9))
+        (json!(2), json!(10))
     );
 
     let (status, worker) = node.get_json("/status");

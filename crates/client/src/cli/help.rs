@@ -187,6 +187,11 @@ SH
             已有任务不会被抢占。高优先级等待设备时，新普通任务不能占用它所需的设备，
             不需要这些设备的任务仍可运行。
             显式有限 --timeout 不等于 --priority 1，也不会自动提高优先级。
+        --share-mode exclusive|shared
+            任务共享模式，默认 exclusive。shared 任务可在调度层与其他 shared 任务
+            共用同一张物理卡，但不能与 exclusive 任务共用同一张物理卡。
+            shared 任务必须提供有效的硬 --timeout（或节点 NEU_BOX_COMMAND_TIMEOUT
+            上限），缺失或无效会被 Worker 拒绝。shared 任务不会豁免空闲回收与管理员上限。
 
     环境、等待与时限
         --env KEY[=VALUE]

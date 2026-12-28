@@ -103,6 +103,159 @@ pub fn pick_safe_later(
     None
 }
 
+fn request_requires_devices(request: RequestRef<'_>) -> bool {
+    !request.device_ids.is_empty() || request.device_num > 0
+}
+
+fn fits_mode(
+    request: RequestRef<'_>,
+    shared: bool,
+    exclusive_mask: &[bool],
+    shared_mask: &[bool],
+) -> bool {
+    let mask = if shared { shared_mask } else { exclusive_mask };
+    if !request.device_ids.is_empty() {
+        request
+            .device_ids
+            .iter()
+            .all(|device| mask.get(*device as usize).copied().unwrap_or(false))
+    } else if request.device_num <= 0 {
+        true
+    } else {
+        let len = mask.iter().filter(|value| **value).count();
+        request.device_num <= i64::try_from(len).unwrap_or(i64::MAX)
+    }
+}
+
+fn select_automatic_for_mask(
+    cards: &[Card],
+    device_num: i64,
+    mask: &[bool],
+    device_count: usize,
+) -> Vec<u32> {
+    let allowed: Vec<Card> = cards
+        .iter()
+        .copied()
+        .filter(|card| {
+            let index = card.device_id as usize;
+            index < device_count && mask.get(index).copied().unwrap_or(false)
+        })
+        .collect();
+    select_devices(&[], device_num, &allowed)
+}
+
+/// Mode-aware admission for later high/normal rows while the high head is
+/// blocked.  Shared candidates may reuse shared-available cards, but conflicts
+/// reserved by exclusive high rows still block them; exclusive candidates can
+/// never use shared-reserved cards.
+pub fn pick_safe_later_with_modes(
+    cards: &[Card],
+    rows: &[PendingRow<'_>],
+    row_shared: &[bool],
+    high_count: usize,
+    exclusive_mask: &[bool],
+    shared_mask: &[bool],
+) -> Option<usize> {
+    let max_card = cards
+        .iter()
+        .map(|card| card.device_id as usize)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let device_count = exclusive_mask.len().max(shared_mask.len()).max(max_card);
+    let mut reserved_any = vec![false; device_count];
+    let mut reserved_exclusive = vec![false; device_count];
+    let mut reserve_all = false;
+    for (index, row) in rows.iter().enumerate().take(high_count) {
+        let row_is_shared = row_shared.get(index).copied().unwrap_or(false);
+        let request = row.request;
+        for &device in request.device_ids {
+            if let Some(slot) = reserved_any.get_mut(device as usize) {
+                *slot = true;
+            }
+            if !row_is_shared && let Some(slot) = reserved_exclusive.get_mut(device as usize) {
+                *slot = true;
+            }
+        }
+        if request.device_num > 0 && request.device_ids.is_empty() {
+            reserve_all = true;
+        }
+    }
+
+    for (index, row) in rows.iter().enumerate().take(high_count).skip(1) {
+        if !request_requires_devices(row.request) {
+            return Some(index);
+        }
+    }
+
+    for (index, row) in rows.iter().enumerate().skip(high_count) {
+        let request = row.request;
+        let row_is_shared = row_shared.get(index).copied().unwrap_or(false);
+        if !fits_mode(request, row_is_shared, exclusive_mask, shared_mask) {
+            continue;
+        }
+        if !request_requires_devices(request) {
+            return Some(index);
+        }
+        if row_is_shared {
+            if !request.device_ids.is_empty() {
+                if reserve_all {
+                    continue;
+                }
+                if request
+                    .device_ids
+                    .iter()
+                    .any(|device| reserved_exclusive[*device as usize])
+                {
+                    continue;
+                }
+                return Some(index);
+            }
+            if reserve_all {
+                continue;
+            }
+            let selected =
+                select_automatic_for_mask(cards, request.device_num, shared_mask, device_count);
+            if selected.is_empty() {
+                continue;
+            }
+            if selected
+                .iter()
+                .any(|device| reserved_exclusive[*device as usize])
+            {
+                continue;
+            }
+            return Some(index);
+        }
+        if !request.device_ids.is_empty() {
+            if reserve_all {
+                continue;
+            }
+            if request
+                .device_ids
+                .iter()
+                .any(|device| reserved_any[*device as usize])
+            {
+                continue;
+            }
+            return Some(index);
+        }
+        if reserve_all {
+            continue;
+        }
+        let selected =
+            select_automatic_for_mask(cards, request.device_num, exclusive_mask, device_count);
+        if selected.is_empty() {
+            continue;
+        }
+        if selected.iter().any(|device| reserved_any[*device as usize]) {
+            continue;
+        }
+        return Some(index);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

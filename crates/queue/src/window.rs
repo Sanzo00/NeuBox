@@ -1,7 +1,9 @@
-use neubox_scheduler::arbitration::{pick_cpu_later, pick_safe_later};
+use neubox_scheduler::arbitration::{pick_cpu_later, pick_safe_later_with_modes};
 use neubox_scheduler::model::{Card, PendingRow, RequestRef, RunningRow, WindowMode};
 use neubox_scheduler::selection::select_devices;
-use neubox_scheduler::window::{WindowConfig, WindowState, observe};
+use neubox_scheduler::window::{
+    WindowConfig, WindowState, availability_masks, observe_with_sharing,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -11,22 +13,26 @@ pub(crate) struct PendingView<'a> {
     pub device_num: i64,
     pub timeout: Option<f64>,
     pub enqueue_seq: Option<i64>,
+    pub shared: bool,
 }
 
 pub(crate) struct RunningView<'a> {
     pub devices: &'a [String],
     pub deadline: Option<f64>,
     pub dispatch_seq: Option<i64>,
+    pub shared: bool,
 }
 
 struct DenseMap {
     map: HashMap<String, u32>,
+    devices: Vec<String>,
 }
 
 impl DenseMap {
     fn new() -> Self {
         Self {
             map: HashMap::new(),
+            devices: Vec::new(),
         }
     }
 
@@ -34,13 +40,18 @@ impl DenseMap {
         if let Some(existing) = self.map.get(device) {
             return *existing;
         }
-        let id = self.map.len() as u32;
+        let id = self.devices.len() as u32;
+        self.devices.push(device.to_string());
         self.map.insert(device.to_string(), id);
         id
     }
 
+    fn device(&self, id: u32) -> &str {
+        &self.devices[id as usize]
+    }
+
     fn len(&self) -> usize {
-        self.map.len()
+        self.devices.len()
     }
 }
 
@@ -115,16 +126,20 @@ impl TrialWindow {
         self.state.mode = None;
     }
 
+    pub(crate) fn sync_head_id(&mut self, id: Option<&str>) {
+        match id {
+            None => self.reset(),
+            Some(id) => {
+                if self.head_key.as_deref() != Some(id) {
+                    self.reset();
+                    self.head_key = Some(id.to_string());
+                }
+            }
+        }
+    }
+
     fn sync_head(&mut self, pending: &[PendingView<'_>]) {
-        if pending.is_empty() {
-            self.reset();
-            return;
-        }
-        let id = pending[0].id.to_string();
-        if self.head_key.as_deref() != Some(id.as_str()) {
-            self.reset();
-            self.head_key = Some(id);
-        }
+        self.sync_head_id(pending.first().map(|item| item.id));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -140,19 +155,17 @@ impl TrialWindow {
     ) -> (Option<usize>, neubox_scheduler::model::WindowDecision) {
         let mut dense = DenseMap::new();
         let free_ids: Vec<u32> = free.iter().map(|device| dense.id(device)).collect();
-        let free_nodes: Vec<i64> = free
-            .iter()
-            .map(|device| topology_node(topology, device))
-            .collect();
-        let free_minors: Vec<i64> = free.iter().map(|device| minor_of(device)).collect();
         let managed_ids: Vec<u32> = managed.iter().map(|device| dense.id(device)).collect();
 
         let mut running_owned: Vec<Vec<u32>> = Vec::with_capacity(running.len());
+        let mut running_shared: Vec<bool> = Vec::with_capacity(running.len());
         for item in running {
             let ids: Vec<u32> = item.devices.iter().map(|device| dense.id(device)).collect();
             running_owned.push(ids);
+            running_shared.push(item.shared);
         }
         let mut pending_owned: Vec<Vec<u32>> = Vec::with_capacity(pending.len());
+        let mut pending_shared: Vec<bool> = Vec::with_capacity(pending.len());
         for item in pending {
             let ids: Vec<u32> = item
                 .device_ids
@@ -160,6 +173,7 @@ impl TrialWindow {
                 .map(|device| dense.id(device))
                 .collect();
             pending_owned.push(ids);
+            pending_shared.push(item.shared);
         }
 
         let device_count = dense.len();
@@ -178,14 +192,15 @@ impl TrialWindow {
             }
         }
 
-        let cards: Vec<Card> = free_ids
-            .iter()
-            .zip(free_nodes.iter())
-            .zip(free_minors.iter())
-            .map(|((device_id, node), minor)| Card {
-                device_id: *device_id,
-                node: (*node >= 0).then_some(*node),
-                minor: *minor,
+        let cards: Vec<Card> = (0..dense.len() as u32)
+            .map(|device_id| {
+                let device = dense.device(device_id);
+                let node = topology_node(topology, device);
+                Card {
+                    device_id,
+                    node: (node >= 0).then_some(node),
+                    minor: minor_of(device),
+                }
             })
             .collect();
 
@@ -211,7 +226,7 @@ impl TrialWindow {
             .collect();
         let head_enqueue_seq = pending.first().and_then(|item| item.enqueue_seq);
 
-        let (next_state, decision) = observe(
+        let (next_state, decision) = observe_with_sharing(
             &self.config,
             &self.state,
             now,
@@ -222,16 +237,29 @@ impl TrialWindow {
             &managed_mask,
             managed_count,
             head_enqueue_seq,
+            &pending_shared,
+            &running_shared,
         );
         self.state = next_state;
+        let (exclusive_mask, shared_mask) =
+            availability_masks(&free_mask, &running_rows, &running_shared);
+        let exclusive_len = exclusive_mask.iter().filter(|value| **value).count();
 
         let chosen = if decision.draining {
-            pick_cpu_later(&pending_rows, 1, &free_mask, free.len())
+            pick_cpu_later(&pending_rows, 1, &exclusive_mask, exclusive_len)
         } else if high_count > 0 {
-            pick_safe_later(&cards, &pending_rows, high_count, &free_mask, device_count)
-                .or(decision.dispatch_index)
+            pick_safe_later_with_modes(
+                &cards,
+                &pending_rows,
+                &pending_shared,
+                high_count,
+                &exclusive_mask,
+                &shared_mask,
+            )
+            .or(decision.dispatch_index)
         } else {
-            pick_cpu_later(&pending_rows, 1, &free_mask, free.len()).or(decision.dispatch_index)
+            pick_cpu_later(&pending_rows, 1, &exclusive_mask, exclusive_len)
+                .or(decision.dispatch_index)
         };
         (chosen, decision)
     }

@@ -51,11 +51,41 @@ impl Default for WindowState {
     }
 }
 
+/// Compute per-mode availability masks from the physical free mask and the
+/// running rows.  Exclusive work only sees physical cards free of every
+/// running or external allocation.  Shared work may also reuse cards currently
+/// occupied by other shared tasks, but never cards held by exclusive work.
+pub fn availability_masks(
+    free_mask: &[bool],
+    running: &[RunningRow<'_>],
+    running_shared: &[bool],
+) -> (Vec<bool>, Vec<bool>) {
+    let mut exclusive = free_mask.to_vec();
+    let mut shared = free_mask.to_vec();
+    for (index, item) in running.iter().enumerate() {
+        let item_shared = running_shared.get(index).copied().unwrap_or(false);
+        for &device in item.devices {
+            let Some(slot_index) = usize::try_from(device).ok() else {
+                continue;
+            };
+            if slot_index >= exclusive.len() {
+                continue;
+            }
+            if item_shared {
+                shared[slot_index] = true;
+                exclusive[slot_index] = false;
+            } else {
+                exclusive[slot_index] = false;
+                shared[slot_index] = false;
+            }
+        }
+    }
+    (exclusive, shared)
+}
+
 /// Update per-head state and choose an optional bounded backfill row.
 ///
-/// `free_mask`/`managed_mask` are indexed by per-call numeric device id.
-/// `free_unique` is the number of distinct free cards.  Running deadlines are
-/// precomputed by Python from the configured margin.
+/// This compatibility entry point treats every row as exclusive.
 #[allow(clippy::too_many_arguments)]
 pub fn observe(
     config: &WindowConfig,
@@ -69,6 +99,44 @@ pub fn observe(
     managed_count: usize,
     head_enqueue_seq: Option<i64>,
 ) -> (WindowState, WindowDecision) {
+    let defaults = vec![false; pending.len().max(running.len())];
+    let pending_shared = &defaults[..pending.len()];
+    let running_shared = &defaults[..running.len()];
+    observe_with_sharing(
+        config,
+        state,
+        now,
+        pending,
+        running,
+        free_mask,
+        free_unique,
+        managed_mask,
+        managed_count,
+        head_enqueue_seq,
+        pending_shared,
+        running_shared,
+    )
+}
+
+/// Mode-aware observation entry point used by the queue.
+///
+/// `pending_shared` and `running_shared` are indexed parallel to `pending` and
+/// `running`.  Missing entries default to exclusive.
+#[allow(clippy::too_many_arguments)]
+pub fn observe_with_sharing(
+    config: &WindowConfig,
+    state: &WindowState,
+    now: f64,
+    pending: &[PendingRow<'_>],
+    running: &[RunningRow<'_>],
+    free_mask: &[bool],
+    _free_unique: usize,
+    managed_mask: &[bool],
+    managed_count: usize,
+    head_enqueue_seq: Option<i64>,
+    pending_shared: &[bool],
+    running_shared: &[bool],
+) -> (WindowState, WindowDecision) {
     let mut next = state.clone();
     if pending.is_empty() {
         next.width = 0.0;
@@ -79,88 +147,142 @@ pub fn observe(
     }
 
     if next.draining {
-        return (
-            next.clone(),
-            WindowDecision {
-                draining: true,
-                mode: Some(WindowMode::Drain),
-                width: Some(next.width),
-                deadline: next.deadline,
-                ..WindowDecision::default()
-            },
-        );
+        return drain_decision(next);
     }
 
+    let (exclusive_mask, shared_mask) = availability_masks(free_mask, running, running_shared);
+    let exclusive_len = exclusive_mask.iter().filter(|value| **value).count();
+    let shared_len = shared_mask.iter().filter(|value| **value).count();
     let head = pending[0];
-    let later_running = running
-        .iter()
-        .any(|item| match (head_enqueue_seq, item.dispatch_seq) {
-            (Some(head_seq), Some(dispatch_seq)) => dispatch_seq > head_seq,
-            _ => false,
-        });
-    if later_running {
-        let mut baseline = free_mask.to_vec();
-        for item in running {
-            if head_enqueue_seq.is_some_and(|head_seq| {
-                item.dispatch_seq
-                    .is_some_and(|dispatch_seq| dispatch_seq > head_seq)
-            }) {
-                for &device in item.devices {
-                    if managed_mask[device as usize] {
-                        baseline[device as usize] = true;
-                    }
-                }
-            }
-        }
-        let baseline_len = baseline.iter().filter(|value| **value).count();
-        if fits(head.request, &baseline, baseline_len) {
-            next.draining = true;
-            next.mode = Some(WindowMode::Drain);
-            next.deadline = None;
-            return (
-                next.clone(),
-                WindowDecision {
-                    draining: true,
-                    mode: Some(WindowMode::Drain),
-                    width: Some(next.width),
-                    ..WindowDecision::default()
-                },
-            );
-        }
-    }
+    let head_shared = pending_shared.first().copied().unwrap_or(false);
+    let head_fits_now = fits_request(
+        head.request,
+        head_shared,
+        &exclusive_mask,
+        &shared_mask,
+        exclusive_len,
+        shared_len,
+    );
+    let head_blocked = !head_fits_now;
+    let head_multi = needs_multiple_cards(head.request);
 
     let protected = earliest_head_start(
         now,
         head.request,
+        head_shared,
         running,
-        free_mask,
+        running_shared,
+        &exclusive_mask,
         managed_mask,
         managed_count,
     );
+
+    let overtakers: Vec<usize> = running
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let later = match (head_enqueue_seq, item.dispatch_seq) {
+                (Some(head_seq), Some(dispatch_seq)) => dispatch_seq > head_seq,
+                _ => false,
+            };
+            if !later {
+                return None;
+            }
+            let item_shared = running_shared.get(index).copied().unwrap_or(false);
+            if head_shared && item_shared {
+                return None;
+            }
+            Some(index)
+        })
+        .collect();
+    if head_blocked && head_multi && !overtakers.is_empty() {
+        let mut baseline = if head_shared {
+            shared_mask.clone()
+        } else {
+            exclusive_mask.clone()
+        };
+        for index in overtakers {
+            for &device in running[index].devices {
+                let Some(slot_index) = usize::try_from(device).ok() else {
+                    continue;
+                };
+                if slot_index < baseline.len()
+                    && managed_mask.get(slot_index).copied().unwrap_or(false)
+                {
+                    baseline[slot_index] = true;
+                }
+            }
+        }
+        let baseline_len = baseline.iter().filter(|value| **value).count();
+        if fits_request(
+            head.request,
+            head_shared,
+            &baseline,
+            &baseline,
+            baseline_len,
+            baseline_len,
+        ) {
+            let safety_window = if next.mode == Some(WindowMode::Speculative) && next.width > 0.0 {
+                next.width
+            } else {
+                config.initial
+            };
+            let exceeds_window = match protected {
+                None => true,
+                Some(expected) => expected - now > safety_window + EPS,
+            };
+            if exceeds_window {
+                return drain_decision(next);
+            }
+        }
+    }
+
     if let Some(protected) = protected {
         next.mode = Some(WindowMode::Known);
         next.deadline = None;
-        // A candidate released by this bound cannot occupy any device
-        // at the protected moment. Its particular NUMA placement is immaterial.
         for (index, candidate) in pending.iter().enumerate().skip(1) {
-            let Some(timeout) = candidate.timeout else {
-                continue;
-            };
-            if now + timeout + config.margin > protected + EPS {
+            let candidate_shared = pending_shared.get(index).copied().unwrap_or(false);
+            if !fits_request(
+                candidate.request,
+                candidate_shared,
+                &exclusive_mask,
+                &shared_mask,
+                exclusive_len,
+                shared_len,
+            ) {
                 continue;
             }
-            if !fits(candidate.request, free_mask, free_unique) {
+            let in_budget = candidate
+                .timeout
+                .is_some_and(|timeout| now + timeout + config.margin <= protected + EPS);
+            if requires_devices(candidate.request) {
+                if in_budget {
+                    return (
+                        next.clone(),
+                        WindowDecision {
+                            dispatch_index: Some(index),
+                            mode: Some(WindowMode::Known),
+                            protected_time: Some(protected),
+                            ..WindowDecision::default()
+                        },
+                    );
+                }
+                if head_blocked && head_multi {
+                    return drain_decision(next);
+                }
                 continue;
             }
-            return (
-                next.clone(),
-                WindowDecision {
-                    dispatch_index: Some(index),
-                    mode: Some(WindowMode::Known),
-                    protected_time: Some(protected),
-                    ..WindowDecision::default()
-                },
-            );
+            if in_budget {
+                return (
+                    next.clone(),
+                    WindowDecision {
+                        dispatch_index: Some(index),
+                        mode: Some(WindowMode::Known),
+                        protected_time: Some(protected),
+                        ..WindowDecision::default()
+                    },
+                );
+            }
         }
         return (
             next.clone(),
@@ -189,25 +311,50 @@ pub fn observe(
 
     let deadline = next.deadline.unwrap_or(now + next.width);
     for (index, candidate) in pending.iter().enumerate().skip(1) {
-        let Some(timeout) = candidate.timeout else {
-            continue;
-        };
-        if now + timeout + config.margin > deadline + EPS {
+        let candidate_shared = pending_shared.get(index).copied().unwrap_or(false);
+        if !fits_request(
+            candidate.request,
+            candidate_shared,
+            &exclusive_mask,
+            &shared_mask,
+            exclusive_len,
+            shared_len,
+        ) {
             continue;
         }
-        if !fits(candidate.request, free_mask, free_unique) {
+        let in_budget = candidate
+            .timeout
+            .is_some_and(|timeout| now + timeout + config.margin <= deadline + EPS);
+        if requires_devices(candidate.request) {
+            if in_budget {
+                return (
+                    next.clone(),
+                    WindowDecision {
+                        dispatch_index: Some(index),
+                        mode: Some(WindowMode::Speculative),
+                        width: Some(next.width),
+                        deadline: next.deadline,
+                        ..WindowDecision::default()
+                    },
+                );
+            }
+            if head_blocked && head_multi {
+                return drain_decision(next);
+            }
             continue;
         }
-        return (
-            next.clone(),
-            WindowDecision {
-                dispatch_index: Some(index),
-                mode: Some(WindowMode::Speculative),
-                width: Some(next.width),
-                deadline: next.deadline,
-                ..WindowDecision::default()
-            },
-        );
+        if in_budget {
+            return (
+                next.clone(),
+                WindowDecision {
+                    dispatch_index: Some(index),
+                    mode: Some(WindowMode::Speculative),
+                    width: Some(next.width),
+                    deadline: next.deadline,
+                    ..WindowDecision::default()
+                },
+            );
+        }
     }
     (
         next.clone(),
@@ -220,12 +367,45 @@ pub fn observe(
     )
 }
 
-fn fits(request: RequestRef<'_>, mask: &[bool], len: usize) -> bool {
+fn drain_decision(mut next: WindowState) -> (WindowState, WindowDecision) {
+    let width = next.width;
+    let deadline = next.deadline;
+    next.draining = true;
+    next.mode = Some(WindowMode::Drain);
+    (
+        next,
+        WindowDecision {
+            draining: true,
+            mode: Some(WindowMode::Drain),
+            width: Some(width),
+            deadline,
+            ..WindowDecision::default()
+        },
+    )
+}
+
+fn is_shared(flags: &[bool], index: usize) -> bool {
+    flags.get(index).copied().unwrap_or(false)
+}
+
+fn requires_devices(request: RequestRef<'_>) -> bool {
+    !request.device_ids.is_empty() || request.device_num > 0
+}
+
+fn needs_multiple_cards(request: RequestRef<'_>) -> bool {
+    if !request.device_ids.is_empty() {
+        request.device_ids.len() >= 2
+    } else {
+        request.device_num >= 2
+    }
+}
+
+fn fits_mask(request: RequestRef<'_>, mask: &[bool], len: usize) -> bool {
     if !request.device_ids.is_empty() {
         request
             .device_ids
             .iter()
-            .all(|device| mask[*device as usize])
+            .all(|device| mask.get(*device as usize).copied().unwrap_or(false))
     } else if request.device_num <= 0 {
         true
     } else {
@@ -233,32 +413,57 @@ fn fits(request: RequestRef<'_>, mask: &[bool], len: usize) -> bool {
     }
 }
 
+fn fits_request(
+    request: RequestRef<'_>,
+    shared: bool,
+    exclusive_mask: &[bool],
+    shared_mask: &[bool],
+    exclusive_len: usize,
+    shared_len: usize,
+) -> bool {
+    if shared {
+        fits_mask(request, shared_mask, shared_len)
+    } else {
+        fits_mask(request, exclusive_mask, exclusive_len)
+    }
+}
+
 fn earliest_head_start(
     now: f64,
     head: RequestRef<'_>,
+    head_shared: bool,
     running: &[RunningRow<'_>],
+    running_shared: &[bool],
     free_mask: &[bool],
     managed_mask: &[bool],
     managed_count: usize,
 ) -> Option<f64> {
     if managed_count == 0 {
-        return fits(head, managed_mask, 0).then_some(now);
+        return fits_mask(head, managed_mask, 0).then_some(now);
     }
 
     let len = managed_mask.len();
     let mut permanent = vec![false; len];
     let mut allocated = vec![false; len];
     let mut known: Vec<(f64, Vec<u32>)> = Vec::new();
-    for item in running {
+    for (index, item) in running.iter().enumerate() {
+        let item_shared = is_shared(running_shared, index);
         let mut managed_devices = Vec::new();
         for &device in item.devices {
-            let index = device as usize;
+            let index = match usize::try_from(device) {
+                Ok(index) if index < len => index,
+                _ => continue,
+            };
             if managed_mask[index] {
                 allocated[index] = true;
-                if !managed_devices.contains(&device) {
+                if (!head_shared || !item_shared) && !managed_devices.contains(&device) {
                     managed_devices.push(device);
                 }
             }
+        }
+        if head_shared && item_shared {
+            // Shared work may coexist with a shared head immediately.
+            continue;
         }
         match item.deadline {
             None => {
@@ -309,7 +514,10 @@ fn earliest_head_start(
         }
         let fits_now = if !head.device_ids.is_empty() {
             head.device_ids.iter().all(|device| {
-                let index = *device as usize;
+                let index = match usize::try_from(*device) {
+                    Ok(index) if index < len => index,
+                    _ => return false,
+                };
                 managed_mask[index] && !unavailable[index]
             })
         } else if head.device_num <= 0 {
@@ -559,6 +767,90 @@ mod tests {
             None,
         );
         assert!(!reset.draining);
+    }
+
+    #[test]
+    fn multi_card_head_budget_threshold_dispatches_inside_and_drains_outside() {
+        let cfg = config();
+        let head = row(&[], 2, None);
+        let run = [running(&[0], None, None)];
+        let (_state, inside) = call(
+            &cfg,
+            &WindowState::default(),
+            0.0,
+            &[head, row(&[1], 0, Some(5.0))],
+            &run,
+            &[1],
+        );
+        assert!(!inside.draining);
+        assert_eq!(inside.dispatch_index, Some(1));
+        assert_eq!(inside.mode, Some(WindowMode::Speculative));
+
+        let (state, outside) = call(
+            &cfg,
+            &WindowState::default(),
+            0.0,
+            &[head, row(&[1], 0, Some(5.5))],
+            &run,
+            &[1],
+        );
+        assert!(outside.draining);
+        assert_eq!(outside.dispatch_index, None);
+        assert_eq!(outside.mode, Some(WindowMode::Drain));
+        let (_, persisted) = call(
+            &cfg,
+            &state,
+            1.0,
+            &[head, row(&[1], 0, Some(1.0))],
+            &run,
+            &[1],
+        );
+        assert!(persisted.draining);
+        assert_eq!(persisted.dispatch_index, None);
+    }
+
+    #[test]
+    fn shared_head_coexists_with_running_shared_but_exclusive_head_waits() {
+        let cfg = config();
+        let managed = vec![0, 1];
+        let (free_mask, managed_mask) = masks(&[1], &managed, 2);
+        let run = [running(&[0], Some(10.0), None)];
+        let running_shared = [true];
+        let head = row(&[0], 0, None);
+
+        let (_, shared_decision) = observe_with_sharing(
+            &cfg,
+            &WindowState::default(),
+            0.0,
+            &[row(&[0], 0, None)],
+            &run,
+            &free_mask,
+            1,
+            &managed_mask,
+            2,
+            None,
+            &[true],
+            &running_shared,
+        );
+        assert_eq!(shared_decision.protected_time, Some(0.0));
+        assert!(!shared_decision.draining);
+
+        let (_, exclusive_decision) = observe_with_sharing(
+            &cfg,
+            &WindowState::default(),
+            0.0,
+            &[head],
+            &run,
+            &free_mask,
+            1,
+            &managed_mask,
+            2,
+            None,
+            &[false],
+            &running_shared,
+        );
+        assert_eq!(exclusive_decision.protected_time, Some(10.0));
+        assert!(!exclusive_decision.draining);
     }
 
     #[test]

@@ -209,6 +209,11 @@ start 启动并确认授权后返回
 - 取消、超时、启动错误和清理错误不能因为业务退出码为零而被显示为成功。
   可选的每任务执行超时（HTTP `timeout` 秒 / `submit --timeout`）到点强制终止
   任务进程树和本任务容器；超时记录为 `failed`、退出码 124、`timed_out=true`。
+- 任务默认使用 HTTP `share_mode=exclusive`（`--share-mode exclusive|shared`）。
+  `shared` 任务可与其他 shared 任务共用同一张物理卡、但不能与 exclusive 共用同一
+  张物理卡，并且提交时必须提供有效的硬超时（请求 `timeout` 或节点上限），否则拒绝
+  提交。BPF 通过多 owner 预留成员表与独立计数表支持 shared 同卡访问，现有
+  exclusive 独占隔离、容器委托、保护池与 major reservation 语义保持不变。
 - 脚本的正常 stdin 不承担交互输入。`--script -` 是提交时读取脚本，脚本内部仍可通过管道或 heredoc 给 `docker exec -i` 等命令提供输入。
 - 不提供面向终端的交互沙盒；需要交互步骤时写进 `submit --script` 的命令序列。
 

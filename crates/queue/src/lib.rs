@@ -27,7 +27,7 @@ use config::{QueueConfig, effective_task_timeout, parse_optional_timeout_number}
 use db::Database;
 use identity::IdentityError;
 use idle::IdleTracker;
-use model::{StopReason, TaskData, wall_now};
+use model::{ShareMode, StopReason, TaskData, wall_now};
 use window::TrialWindow;
 
 pub(crate) struct State {
@@ -138,6 +138,7 @@ pub(crate) struct SubmitTask {
     pub priority: i64,
     pub command_mode: String,
     pub command_argv: Option<Vec<String>>,
+    pub share_mode: ShareMode,
     pub timeout_seconds: Option<f64>,
 }
 
@@ -343,6 +344,11 @@ impl Queue {
         let effective_timeout =
             effective_task_timeout(requested_timeout, self.config.node_command_timeout)
                 .map_err(SubmitError::Validation)?;
+        if request.share_mode == ShareMode::Shared && effective_timeout.is_none() {
+            return Err(SubmitError::Validation(
+                "shared 任务必须提供有效的硬 timeout（timeout 或节点上限）".to_string(),
+            ));
+        }
         if !(0..=1).contains(&request.priority) {
             return Err(SubmitError::Validation(format!(
                 "priority 只能是 0（普通）或 1（赶论文）: {}",
@@ -378,6 +384,7 @@ impl Queue {
             command: request.command,
             command_mode: request.command_mode,
             command_argv: request.command_argv,
+            share_mode: request.share_mode,
             cpu: request.cpu,
             mem: request.mem,
             device_num: request.device_num,

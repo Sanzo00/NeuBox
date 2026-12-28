@@ -17,6 +17,9 @@ namespace {
 static_assert(sizeof(struct bpf_config) == 216);
 static_assert(offsetof(struct bpf_config, host_mnt_ns) == 200);
 static_assert(offsetof(struct bpf_config, host_user_ns) == 208);
+static_assert(sizeof(struct reservation_key) == 16);
+static_assert(offsetof(struct reservation_key, device) == 0);
+static_assert(offsetof(struct reservation_key, cgroup_id) == 8);
 
 auto failures = 0;
 
@@ -59,6 +62,33 @@ void test_early_validation_and_shared_devices() {
            "shared managed device is allowed for host");
     expect(decision(1, 1, 1, 1, 0, 0, 0, 1, 0, 0) == 1,
            "shared managed device remains allowed for container");
+}
+
+void test_multi_owner_reservation_helpers() {
+    expect(nb_reservation_present(0) == 0, "zero count means unreserved");
+    expect(nb_reservation_present(1) == 1, "positive count means reserved");
+    expect(nb_reservation_present(3) == 1, "multi-owner count stays reserved");
+    expect(nb_reservation_matches(0, 1, 1) == 0,
+           "stale membership cannot authorize an unreserved card");
+    expect(nb_reservation_matches(1, 0, 0) == 0,
+           "reserved card denies a non-member cgroup");
+    expect(nb_reservation_matches(1, 1, 0) == 0,
+           "non-canonical membership value denies");
+    expect(nb_reservation_matches(1, 1, 1) == 1,
+           "reserved card allows a canonical member cgroup");
+    expect(nb_reservation_matches(1, 1, 1) == 1,
+           "second shared member is allowed by the same membership rule");
+
+    // Multi-owner host path: count>0 + member match allows; non-member denies.
+    expect(decision(1, 1, 0, 0, 0, 0, 0, 1, 1, 0) == 1,
+           "host shared member allowed on multi-owner reserved card");
+    expect(decision(1, 1, 0, 0, 0, 0, 0, 1, 0, 0) == 0,
+           "host non-member denied on multi-owner reserved card");
+    // Multi-owner container path: delegated sandbox must itself be a member.
+    expect(decision(1, 1, 0, 1, 1, 1, 0, 1, 1, 0) == 1,
+           "container delegated member allowed on multi-owner reserved card");
+    expect(decision(1, 1, 0, 1, 1, 0, 0, 1, 0, 0) == 0,
+           "container non-member denied on multi-owner reserved card");
 }
 
 void test_host_root_exemption() {
@@ -146,6 +176,7 @@ void test_container_branch_precedes_root_exemption() {
 auto main() -> int {
     test_mount_identity_failure_cannot_be_rescued_by_key_zero();
     test_early_validation_and_shared_devices();
+    test_multi_owner_reservation_helpers();
     test_host_root_exemption();
     test_host_nonroot_old_authorization();
     test_host_root_can_use_foreign_reserved_card();

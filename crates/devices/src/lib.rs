@@ -64,12 +64,29 @@ impl Devices {
             .into_iter()
             .filter(|device| !allocated.contains(device) && !external.contains(device))
             .collect();
-        free.sort_by_key(|device| {
-            device
-                .split_once(':')
-                .and_then(|(_, minor)| minor.parse::<i64>().ok())
-                .unwrap_or(i64::MAX)
-        });
+        sort_devices(&mut free);
+        Ok(free)
+    }
+
+    /// Devices a shared task may join.  Cards allocated by exclusive tasks are
+    /// always excluded; cards already allocated only by shared tasks remain
+    /// available even if vendor telemetry reports them busy because of those
+    /// shared tasks.  Unallocated cards still honor external-busy evidence.
+    pub fn free_for_shared(&self) -> anyhow::Result<Vec<String>> {
+        let Some(external) = devfs::external_busy(&self.inner) else {
+            return Ok(Vec::new());
+        };
+        let (exclusive_allocated, shared_allocated) =
+            db::allocated_devices_by_scope(&self.inner.db_path)?;
+        let managed: HashSet<String> = devfs::discover_nodes(&self.inner).into_iter().collect();
+        let mut free: Vec<String> = managed
+            .into_iter()
+            .filter(|device| {
+                !exclusive_allocated.contains(device)
+                    && (shared_allocated.contains(device) || !external.contains(device))
+            })
+            .collect();
+        sort_devices(&mut free);
         Ok(free)
     }
 
@@ -92,6 +109,15 @@ impl Devices {
     pub fn device_paths(&self, assigned: &[String]) -> anyhow::Result<Vec<String>> {
         device_paths_impl(&self.inner, assigned)
     }
+}
+
+fn sort_devices(devices: &mut [String]) {
+    devices.sort_by_key(|device| {
+        device
+            .split_once(':')
+            .and_then(|(_, minor)| minor.parse::<i64>().ok())
+            .unwrap_or(i64::MAX)
+    });
 }
 
 fn parse_minor_identity(device: &str) -> Result<i64> {

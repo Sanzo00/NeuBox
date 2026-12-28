@@ -10,12 +10,21 @@
 
 #define BPF_CONFIG_MAX_MAJORS 16
 #define BPF_CONFIG_MAX_SHARED 16
+#define BPF_RESERVED_DEVICES_MAX_ENTRIES 1024
+#define BPF_RESERVED_DEVICE_COUNTS_MAX_ENTRIES 256
 
-// Layout must match native/sandbox/src/sandbox.hpp BpfConfig and the packaged
-// verifier probe.  The loader checks .rodata value_size before every load.
+// Layout must match crates/sandbox/src/policy.rs BpfConfig/ReservationKey and
+// the packaged verifier probe.  The loader checks .rodata and map shapes
+// before every reuse/load.
 struct dev_key {
     unsigned int major;
     unsigned int minor;
+};
+
+// Multi-owner membership key: one (device, cgroup) entry per active reservation.
+struct reservation_key {
+    struct dev_key device;
+    unsigned long long cgroup_id;
 };
 
 struct bpf_config {
@@ -59,6 +68,16 @@ static inline int nb_device_is_shared(const volatile struct bpf_config *config,
         }
     }
     return 0;
+}
+
+static inline int nb_reservation_present(unsigned int count) {
+    return count > 0;
+}
+
+static inline int nb_reservation_matches(int reservation_present,
+                                         int membership_found,
+                                         unsigned int membership_value) {
+    return reservation_present && membership_found && membership_value == 1;
 }
 
 // Host-root exemption is intentionally narrow and vendor-neutral: the

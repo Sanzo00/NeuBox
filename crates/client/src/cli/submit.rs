@@ -51,6 +51,7 @@ struct CommandRequest<'a> {
     memory: i64,
     mem_unit: &'a str,
     priority: i64,
+    share_mode: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     timeout: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -234,6 +235,7 @@ impl<'a> App<'a> {
                 memory: options.resource.memory,
                 mem_unit: "GB",
                 priority: options.priority,
+                share_mode: &options.share_mode,
                 timeout: timeout_value,
                 target: Some(&target),
             };
@@ -291,6 +293,7 @@ impl<'a> App<'a> {
                 memory: options.resource.memory,
                 mem_unit: "GB",
                 priority: options.priority,
+                share_mode: &options.share_mode,
                 timeout: timeout_value,
                 target: Some(&target),
             };
@@ -501,6 +504,7 @@ fn parse_submit_options(args: &[String]) -> Result<SubmitOptions, String> {
     let mut options = SubmitOptions {
         resource: ResourceOptions::default(),
         priority: 0,
+        share_mode: "exclusive".to_string(),
         timeout: None,
         timeout_set: false,
         wait: false,
@@ -565,6 +569,17 @@ fn parse_submit_options(args: &[String]) -> Result<SubmitOptions, String> {
             "--priority" => {
                 let raw = option_value(args, &mut index)?;
                 options.priority = non_negative_integer("--priority", &raw)?;
+            }
+            "--share-mode" => {
+                let raw = option_value(args, &mut index)?;
+                let mode = raw.trim().to_ascii_lowercase();
+                if mode != "exclusive" && mode != "shared" {
+                    return Err(format!(
+                        "--share-mode 只能是 exclusive 或 shared: {}",
+                        super::output::go_quote(&raw)
+                    ));
+                }
+                options.share_mode = mode;
             }
             "--timeout" => {
                 let raw = option_value(args, &mut index)?;

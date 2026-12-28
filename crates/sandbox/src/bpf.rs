@@ -8,7 +8,7 @@ use std::ptr;
 use crate::cgroup::{cgroup_names, mount_namespace_of, user_namespace_of};
 use crate::constants::{
     K_BPF_MAP_DIRECTORY, K_BPF_PROGRAM_PIN, K_CONTAINER_OWNER_PIN, K_PROTECTED_DEVICES_PIN,
-    K_RESERVED_DEVICES_PIN, K_RESERVED_MAJORS_PIN,
+    K_RESERVED_DEVICE_COUNTS_PIN, K_RESERVED_DEVICES_PIN, K_RESERVED_MAJORS_PIN,
 };
 use crate::error::{SandboxError, errno_now, system_from_errno};
 use crate::ffi::{
@@ -21,28 +21,43 @@ use crate::libbpf::{
     map_info, map_name, map_value_size, next_map, open_object, open_pin, open_root_cgroup,
     pin_exists, pin_map, pin_program, program_fd, program_id, program_info, set_initial_value,
 };
-use crate::maps::{populate_protected_devices, validate_pinned_protected_devices};
+use crate::maps::{
+    populate_protected_devices, validate_pinned_protected_devices, validate_pinned_reservations,
+};
 use crate::pinned::{program_map_ids, read_associated_rodata_config};
 use crate::policy::{
-    BpfConfig, BpfPolicy, CgroupMajorKey, DeviceId, config_from_policy, describe_config_mismatch,
+    BpfConfig, BpfPolicy, CgroupMajorKey, DeviceId, K_MAX_CONTAINER_OWNERS,
+    K_MAX_PROTECTED_DEVICES_ENTRIES, K_MAX_RESERVED_DEVICE_COUNTS, K_MAX_RESERVED_DEVICES,
+    K_MAX_RESERVED_MAJORS, ReservationKey, config_from_policy, describe_config_mismatch,
 };
 use crate::sys;
 
+#[derive(Clone, Copy, Debug)]
 struct MapPin {
     name: &'static str,
     path: &'static str,
     ty: u32,
     key_size: u32,
     value_size: u32,
+    max_entries: u32,
 }
 
-const MAP_PINS: [MapPin; 4] = [
+const MAP_PINS: [MapPin; 5] = [
     MapPin {
         name: "reserved_devices",
         path: K_RESERVED_DEVICES_PIN,
         ty: BPF_MAP_TYPE_HASH,
+        key_size: size_of::<ReservationKey>() as u32,
+        value_size: size_of::<u8>() as u32,
+        max_entries: K_MAX_RESERVED_DEVICES,
+    },
+    MapPin {
+        name: "reserved_device_counts",
+        path: K_RESERVED_DEVICE_COUNTS_PIN,
+        ty: BPF_MAP_TYPE_HASH,
         key_size: size_of::<DeviceId>() as u32,
-        value_size: size_of::<u64>() as u32,
+        value_size: size_of::<u32>() as u32,
+        max_entries: K_MAX_RESERVED_DEVICE_COUNTS,
     },
     MapPin {
         name: "reserved_majors",
@@ -50,6 +65,7 @@ const MAP_PINS: [MapPin; 4] = [
         ty: BPF_MAP_TYPE_HASH,
         key_size: size_of::<CgroupMajorKey>() as u32,
         value_size: size_of::<u8>() as u32,
+        max_entries: K_MAX_RESERVED_MAJORS,
     },
     MapPin {
         name: "container_owner",
@@ -57,6 +73,7 @@ const MAP_PINS: [MapPin; 4] = [
         ty: BPF_MAP_TYPE_HASH,
         key_size: size_of::<u64>() as u32,
         value_size: size_of::<u64>() as u32,
+        max_entries: K_MAX_CONTAINER_OWNERS,
     },
     MapPin {
         name: "protected_devices",
@@ -64,6 +81,7 @@ const MAP_PINS: [MapPin; 4] = [
         ty: BPF_MAP_TYPE_HASH,
         key_size: size_of::<DeviceId>() as u32,
         value_size: size_of::<u8>() as u32,
+        max_entries: K_MAX_PROTECTED_DEVICES_ENTRIES,
     },
 ];
 
@@ -134,6 +152,31 @@ fn validate_pinned_program_identity(
     Ok(())
 }
 
+fn validate_pinned_map_shape(
+    expected: &MapPin,
+    info: &crate::ffi::BpfMapInfo,
+) -> Result<(), SandboxError> {
+    if info.ty != expected.ty
+        || info.key_size != expected.key_size
+        || info.value_size != expected.value_size
+        || info.max_entries != expected.max_entries
+    {
+        return Err(SandboxError::reload_required(format!(
+            "pinned map {} 形状不匹配: type {}/{}, key {}/{}, value {}/{}, max_entries {}/{}",
+            expected.name,
+            info.ty,
+            expected.ty,
+            info.key_size,
+            expected.key_size,
+            info.value_size,
+            expected.value_size,
+            info.max_entries,
+            expected.max_entries
+        )));
+    }
+    Ok(())
+}
+
 fn validate_pinned_maps(program_descriptor: i32) -> Result<(), SandboxError> {
     let ids = program_map_ids(program_descriptor)?;
     if ids.is_empty() {
@@ -151,15 +194,7 @@ fn validate_pinned_maps(program_descriptor: i32) -> Result<(), SandboxError> {
                 expected.name
             )));
         }
-        if info.ty != expected.ty
-            || info.key_size != expected.key_size
-            || info.value_size != expected.value_size
-        {
-            return Err(SandboxError::reload_required(format!(
-                "pinned map {} 形状不匹配",
-                expected.name
-            )));
-        }
+        validate_pinned_map_shape(expected, &info)?;
     }
     Ok(())
 }
@@ -375,11 +410,16 @@ fn load_fresh_object(object_path: &Path, policy: &BpfPolicy) -> Result<(), Sandb
 
 pub fn validate_bpf_status_ready(object_path: &Path) -> Result<(), SandboxError> {
     if !pins_ready() {
+        if any_pin_exists() {
+            return Err(SandboxError::reload_required(
+                "BPF pin 不完整或来自旧版本，需要先 cleanup",
+            ));
+        }
         return Err(SandboxError::runtime("BPF 程序尚未加载"));
     }
     let program = open_pin(K_BPF_PROGRAM_PIN)?;
-    validate_pinned_program_identity(program.get(), object_path)?;
     validate_pinned_maps(program.get())?;
+    validate_pinned_program_identity(program.get(), object_path)?;
     let cgroup = open_root_cgroup()?;
     let expected = program_id(program.get())?;
     if !validate_device_reserve_attachments(cgroup.get(), Some(expected))? {
@@ -398,8 +438,8 @@ pub fn validate_bpf_list_ready(object_path: &Path) -> Result<(), SandboxError> {
 pub fn ensure_bpf_ready(object_path: &Path, policy: &BpfPolicy) -> Result<(), SandboxError> {
     if pins_ready() {
         let program = open_pin(K_BPF_PROGRAM_PIN)?;
-        validate_pinned_program_identity(program.get(), object_path)?;
         validate_pinned_maps(program.get())?;
+        validate_pinned_program_identity(program.get(), object_path)?;
         let pid = current_pid();
         let host_mnt_ns = mount_namespace_of(pid)?;
         let host_user_ns = user_namespace_of(pid)?;
@@ -410,6 +450,7 @@ pub fn ensure_bpf_ready(object_path: &Path, policy: &BpfPolicy) -> Result<(), Sa
         }
         validate_pinned_policy(program.get(), policy, host_mnt_ns, host_user_ns)?;
         validate_pinned_protected_devices(policy)?;
+        validate_pinned_reservations()?;
         let cgroup = open_root_cgroup()?;
         if !is_attached(cgroup.get(), program.get())? {
             let result = unsafe {
@@ -479,4 +520,64 @@ pub fn unload_bpf() -> Result<(), SandboxError> {
         ));
     }
     remove_pins()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffi::{BPF_MAP_TYPE_HASH, BPF_OBJ_NAME_LEN, BpfMapInfo};
+
+    fn map_info(name: &str, ty: u32, key: u32, value: u32, max_entries: u32) -> BpfMapInfo {
+        let mut info = BpfMapInfo::default();
+        let bytes = name.as_bytes();
+        let length = bytes.len().min(BPF_OBJ_NAME_LEN);
+        info.name[..length].copy_from_slice(&bytes[..length]);
+        info.ty = ty;
+        info.key_size = key;
+        info.value_size = value;
+        info.max_entries = max_entries;
+        info
+    }
+
+    #[test]
+    fn pinned_map_abi_rejects_legacy_reservation_shape() {
+        let expected = MAP_PINS
+            .iter()
+            .find(|pin| pin.name == "reserved_devices")
+            .expect("reserved_devices pin");
+        assert_eq!(expected.key_size, 16);
+        assert_eq!(expected.value_size, 1);
+        assert_eq!(expected.max_entries, 1024);
+
+        // The pre-multi-owner shape: key=DeviceId(8), value=u64(8), max=256.
+        let legacy = map_info("reserved_devices", BPF_MAP_TYPE_HASH, 8, 8, 256);
+        let error = validate_pinned_map_shape(expected, &legacy).unwrap_err();
+        assert!(error.is_reload_required());
+        assert!(error.to_string().contains("形状不匹配"));
+
+        let current = map_info(
+            "reserved_devices",
+            BPF_MAP_TYPE_HASH,
+            expected.key_size,
+            expected.value_size,
+            expected.max_entries,
+        );
+        assert!(validate_pinned_map_shape(expected, &current).is_ok());
+
+        let counts = MAP_PINS
+            .iter()
+            .find(|pin| pin.name == "reserved_device_counts")
+            .expect("reserved_device_counts pin");
+        assert_eq!(counts.key_size, 8);
+        assert_eq!(counts.value_size, 4);
+        assert_eq!(counts.max_entries, 256);
+        let current_counts = map_info(
+            "reserved_device_counts",
+            BPF_MAP_TYPE_HASH,
+            counts.key_size,
+            counts.value_size,
+            counts.max_entries,
+        );
+        assert!(validate_pinned_map_shape(counts, &current_counts).is_ok());
+    }
 }

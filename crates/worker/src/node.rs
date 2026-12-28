@@ -93,10 +93,25 @@ impl Backend for Node {
     }
 
     fn create(&self, name: &str, cpu: i64, mem: &str, devices: &[String]) -> Result<()> {
+        self.create_with_sharing(name, cpu, mem, devices, false)
+    }
+
+    fn create_with_sharing(
+        &self,
+        name: &str,
+        cpu: i64,
+        mem: &str,
+        devices: &[String],
+        shared: bool,
+    ) -> Result<()> {
         if !devices.is_empty() {
-            let free = self.devices.free()?;
+            let available = if shared {
+                self.devices.free_for_shared()?
+            } else {
+                self.devices.free()?
+            };
             ensure!(
-                devices.iter().all(|id| free.contains(id)),
+                devices.iter().all(|id| available.contains(id)),
                 "任务所需设备已不可用"
             );
         }

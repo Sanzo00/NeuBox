@@ -100,8 +100,8 @@ int main(int argc, char** argv) {
         goto done;
     }
     for (const char* map_name :
-         {"reserved_devices", "reserved_majors", "container_owner",
-          "protected_devices"}) {
+         {"reserved_devices", "reserved_device_counts", "reserved_majors",
+          "container_owner", "protected_devices"}) {
         if (bpf_object__find_map_by_name(object, map_name) == nullptr) {
             std::fprintf(stderr, "probe failed: map %s missing\n", map_name);
             goto done;

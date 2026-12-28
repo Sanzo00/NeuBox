@@ -13,7 +13,7 @@ UDA 设备表。** 三处必须同时对，隔离才成立；任何一处被绕�
 
 | 层 | 载体 | 判据 | 代码 |
 |---|---|---|---|
-| ① 沙盒预留 | BPF map `reserved_devices[(major,minor)] = cgroup_id` | 宿主进程看自己 cgroup 有没有预留 | `native/sandbox/bpf/device_block.bpf.c`、`crates/sandbox/src/reservation.rs` |
+| ① 沙盒预留 | BPF map `reserved_device_counts[(major,minor)] = count` + `reserved_devices[(major,minor,cgroup_id)] = 1` | 先看设备 count>0，再查当前 cgroup/委托沙盒是否成员 | `native/sandbox/bpf/device_block.bpf.c`、`crates/sandbox/src/reservation.rs` |
 | ② 容器委托 | BPF map `container_owner[mnt_ns_inum] = sandbox_cgroup_id` | 容器进程先认出"我是容器"，再查委托方沙盒有没有这张卡 | 同上 + `SbxManager.bind_container` |
 | ③ 驱动设备表 | 驱动按 mnt ns 缓存的 UDA ns node | Ascend 驱动自己的 admin 判定 + 该 ns "占"到了哪几张卡 | `gitcode.com/cann/driver`：`uda_access.c` / `uda_fops.c` / `ka_system.c` |
 
@@ -23,8 +23,10 @@ UDA 设备表。** 三处必须同时对，隔离才成立；任何一处被绕�
 ## ① 预留：写在 cgroup 上
 
 `neubox submit`（`POST /tasks`）建一个任务沙盒 cgroup，把设备写进
-`reserved_devices`：`(major, minor) → 沙盒 cgroup id`，同时写
-`reserved_majors[(cgid, major)]` 表示"这个沙盒在该 major 上受管"。任务入口
+`reserved_devices`：`(major, minor, 沙盒 cgroup id) → 1` 成员表，并在
+`reserved_device_counts` 里维护 `(major, minor) → 成员数量`，同时写
+`reserved_majors[(cgid, major)]` 表示"这个沙盒在该 major 上受管"。多个 shared
+任务可以在同一设备上并存多个成员；exclusive 与 shared 的互斥由调度层保证。任务入口
 进程及子进程被写进沙盒 cgroup（`cgroup.procs`，没有嵌套层级，所以判定只做精确
 匹配、不向上找祖先）。面向终端的 `POST /sandbox/acquire` 已移除，返回 410，
 不再产生新的借用进程；历史 acquire 沙盒仍按原有 release/收尸路径收尾。
@@ -32,14 +34,15 @@ UDA 设备表。** 三处必须同时对，隔离才成立；任何一处被绕�
 宿主进程的判定在历史行为上增加了一层**固定保护池**（仅当
 `NEU_BOX_PROTECTED_DEVICES` 显式配置时）：
 
-1. 精确命中预留且预留者是自己的 cgroup → 放行；
-2. 精确命中但预留者是别人 → 拒绝；
+1. 设备预留计数 > 0 且当前 cgroup 是成员 → 放行；
+2. 设备预留计数 > 0 但当前 cgroup 不是成员 → 拒绝；
 3. 卡在长期保护池里且没有自己的动态预留 → 拒绝；
 4. 该 major 上有自己的预留、这张卡却没拿到 → 拒绝；
 5. 其余（未受管的 major、其他设备）→ 放行。
 
 保护池是独立 BPF map `protected_devices[(major,minor)] = 1`，**不写**
-`reserved_devices`，也没有 sentinel owner。沙盒释放只清动态预留，永远不会删除
+动态预留成员/计数表，也没有 sentinel owner。沙盒释放只删除该 cgroup 的成员并递减
+对应设备计数，永远不会删除
 长期保护；宿主 root 例外和容器分支顺序不变。它阻止新的 open，不能撤销已有的
 FD，因此启动时会拒绝夺取已被外部 FD/作业使用的保护卡，而不是杀进程。
 
@@ -87,7 +90,8 @@ neubox docker run --annotation sandbox_cgroup=<沙盒名>
 
 1. 当前 mnt ns 与宿主不同 → 是容器；
 2. `container_owner[mnt_ns]` 查不到委托方 → **一律拒绝**（fail-closed）；
-3. 查到委托方后，只有 `reserved_devices[(major,minor)] == 委托方 cgroup id` 才放行；
+3. 查到委托方后，只有设备 `reserved_device_counts > 0` 且
+   `reserved_devices[(major,minor,委托方 cgroup id)] == 1` 才放行；
 4. **空闲卡也拒绝** —— 容器分支不看"设备空不空"，只看委托方有没有预留。
 
 这套 key 与驱动同宽：用户态 `stat("/proc/<pid>/ns/mnt").st_ino` 就是 BPF 里 CO-RE

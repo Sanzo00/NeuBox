@@ -3,15 +3,20 @@ use std::ffi::c_void;
 use std::io::Write;
 
 use crate::constants::{
-    K_CONTAINER_OWNER_PIN, K_PROTECTED_DEVICES_PIN, K_RESERVED_DEVICES_PIN, K_RESERVED_MAJORS_PIN,
+    K_CONTAINER_OWNER_PIN, K_PROTECTED_DEVICES_PIN, K_RESERVED_DEVICE_COUNTS_PIN,
+    K_RESERVED_DEVICES_PIN, K_RESERVED_MAJORS_PIN,
 };
 use crate::error::{SandboxError, errno_now, system_from_errno};
 use crate::ffi::{
     BPF_ANY, bpf_map_delete_elem, bpf_map_get_next_key, bpf_map_lookup_elem, bpf_map_update_elem,
 };
 use crate::libbpf::{open_pin, pin_exists};
-use crate::policy::{BpfPolicy, CgroupMajorKey, DeviceId};
-use crate::reservation::validate_reservation_conflicts;
+use crate::policy::{BpfPolicy, CgroupMajorKey, DeviceId, ReservationKey};
+use crate::reservation::validate_reservation_state;
+
+fn device_text(device: &DeviceId) -> String {
+    format!("{}:{}", device.major, device.minor)
+}
 
 pub fn read_entries<K: Copy + Default, V: Copy + Default>(
     descriptor: i32,
@@ -56,6 +61,29 @@ pub fn read_entries<K: Copy + Default, V: Copy + Default>(
             }
         }
         current = Some(next);
+    }
+}
+
+fn lookup_value<K: Copy, V: Copy + Default>(
+    descriptor: i32,
+    key: &K,
+) -> Result<Option<V>, SandboxError> {
+    let mut value = V::default();
+    let result = unsafe {
+        bpf_map_lookup_elem(
+            descriptor,
+            (key as *const K).cast::<c_void>(),
+            (&mut value as *mut V).cast::<c_void>(),
+        )
+    };
+    if result == 0 {
+        return Ok(Some(value));
+    }
+    let errno = errno_now();
+    if errno == libc::ENOENT {
+        Ok(None)
+    } else {
+        Err(system_from_errno(errno, "读取 BPF map"))
     }
 }
 
@@ -106,30 +134,103 @@ pub fn validate_pinned_protected_devices(policy: &BpfPolicy) -> Result<(), Sandb
     Ok(())
 }
 
+pub fn validate_pinned_reservations() -> Result<(), SandboxError> {
+    if !pin_exists(K_RESERVED_DEVICES_PIN) || !pin_exists(K_RESERVED_DEVICE_COUNTS_PIN) {
+        return Err(SandboxError::reload_required(
+            "缺少 pinned reserved_devices/reserved_device_counts map",
+        ));
+    }
+    let reserved = open_pin(K_RESERVED_DEVICES_PIN)?;
+    let counts = open_pin(K_RESERVED_DEVICE_COUNTS_PIN)?;
+    let memberships = read_entries::<ReservationKey, u8>(reserved.get())?;
+    let count_entries = read_entries::<DeviceId, u32>(counts.get())?;
+    validate_reservation_state(&memberships, &count_entries).map_err(|error| {
+        SandboxError::reload_required(format!("pinned 动态预留账本不一致: {error}"))
+    })
+}
+
 pub fn reserve_devices(cgroup_id: u64, devices: &[DeviceId]) -> Result<(), SandboxError> {
     if devices.is_empty() {
         return Ok(());
     }
 
-    let reserved = open_pin(K_RESERVED_DEVICES_PIN)?;
-    let existing = read_entries::<DeviceId, u64>(reserved.get())?;
-    validate_reservation_conflicts(cgroup_id, devices, &existing)?;
+    let mut unique = Vec::new();
+    let mut seen_devices = HashSet::new();
+    for &device in devices {
+        if seen_devices.insert(device) {
+            unique.push(device);
+        }
+    }
 
+    let reserved = open_pin(K_RESERVED_DEVICES_PIN)?;
+    let counts = open_pin(K_RESERVED_DEVICE_COUNTS_PIN)?;
     let majors = open_pin(K_RESERVED_MAJORS_PIN)?;
     let mut seen_majors = HashSet::new();
-    for device in devices {
-        let result = unsafe {
-            bpf_map_update_elem(
-                reserved.get(),
-                (device as *const DeviceId).cast::<c_void>(),
-                (&cgroup_id as *const u64).cast::<c_void>(),
-                BPF_ANY,
-            )
+
+    for device in unique {
+        let member_key = ReservationKey { device, cgroup_id };
+        let already_member = match lookup_value::<ReservationKey, u8>(reserved.get(), &member_key)?
+        {
+            Some(1) => true,
+            Some(other) => {
+                return Err(SandboxError::runtime(format!(
+                    "reserved_devices 含非规范成员值: {} cgroup {} 值 {}",
+                    device_text(&device),
+                    cgroup_id,
+                    other
+                )));
+            }
+            None => false,
         };
-        if result != 0 {
-            let errno = errno_now();
-            return Err(system_from_errno(errno, "写入 reserved_devices"));
+        if already_member {
+            let count = lookup_value::<DeviceId, u32>(counts.get(), &device)?;
+            if count.is_none_or(|value| value == 0) {
+                return Err(SandboxError::runtime(format!(
+                    "reserved_device_counts 与 reserved_devices 不一致: {} 缺少正计数",
+                    device_text(&device)
+                )));
+            }
+        } else {
+            let current = lookup_value::<DeviceId, u32>(counts.get(), &device)?.unwrap_or(0);
+            let next = current.checked_add(1).ok_or_else(|| {
+                SandboxError::runtime(format!(
+                    "reserved_device_counts 计数溢出: {}",
+                    device_text(&device)
+                ))
+            })?;
+            let present = 1_u8;
+            let result = unsafe {
+                bpf_map_update_elem(
+                    reserved.get(),
+                    (&member_key as *const ReservationKey).cast::<c_void>(),
+                    (&present as *const u8).cast::<c_void>(),
+                    BPF_ANY,
+                )
+            };
+            if result != 0 {
+                let errno = errno_now();
+                return Err(system_from_errno(errno, "写入 reserved_devices"));
+            }
+            let count_result = unsafe {
+                bpf_map_update_elem(
+                    counts.get(),
+                    (&device as *const DeviceId).cast::<c_void>(),
+                    (&next as *const u32).cast::<c_void>(),
+                    BPF_ANY,
+                )
+            };
+            if count_result != 0 {
+                let errno = errno_now();
+                let _ = unsafe {
+                    bpf_map_delete_elem(
+                        reserved.get(),
+                        (&member_key as *const ReservationKey).cast::<c_void>(),
+                    )
+                };
+                return Err(system_from_errno(errno, "写入 reserved_device_counts"));
+            }
         }
+
         if !seen_majors.insert(device.major) {
             continue;
         }
@@ -157,43 +258,107 @@ pub fn reserve_devices(cgroup_id: u64, devices: &[DeviceId]) -> Result<(), Sandb
 
 pub fn release_all_devices(cgroup_id: u64) -> Result<(), SandboxError> {
     if !pin_exists(K_RESERVED_DEVICES_PIN)
+        && !pin_exists(K_RESERVED_DEVICE_COUNTS_PIN)
         && !pin_exists(K_RESERVED_MAJORS_PIN)
         && !pin_exists(K_CONTAINER_OWNER_PIN)
     {
         return Ok(());
     }
 
-    let reserved = open_pin(K_RESERVED_DEVICES_PIN)?;
-    for (device, owner) in read_entries::<DeviceId, u64>(reserved.get())? {
-        if owner == cgroup_id {
-            let result = unsafe {
+    if pin_exists(K_RESERVED_DEVICES_PIN) {
+        let reserved = open_pin(K_RESERVED_DEVICES_PIN)?;
+        let counts = if pin_exists(K_RESERVED_DEVICE_COUNTS_PIN) {
+            Some(open_pin(K_RESERVED_DEVICE_COUNTS_PIN)?)
+        } else {
+            None
+        };
+        for (member_key, value) in read_entries::<ReservationKey, u8>(reserved.get())? {
+            if member_key.cgroup_id != cgroup_id {
+                continue;
+            }
+            if value != 1 {
+                return Err(SandboxError::runtime(format!(
+                    "reserved_devices 含非规范成员值: {} cgroup {} 值 {}",
+                    device_text(&member_key.device),
+                    cgroup_id,
+                    value
+                )));
+            }
+            let Some(counts) = counts.as_ref() else {
+                return Err(SandboxError::reload_required(
+                    "缺少 pinned reserved_device_counts map",
+                ));
+            };
+            let current = lookup_value::<DeviceId, u32>(counts.get(), &member_key.device)?;
+            let Some(current) = current.filter(|value| *value > 0) else {
+                return Err(SandboxError::reload_required(format!(
+                    "reserved_device_counts 与 reserved_devices 不一致: {} 缺少正计数",
+                    device_text(&member_key.device)
+                )));
+            };
+            let delete_result = unsafe {
                 bpf_map_delete_elem(
                     reserved.get(),
-                    (&device as *const DeviceId).cast::<c_void>(),
+                    (&member_key as *const ReservationKey).cast::<c_void>(),
                 )
             };
-            if result != 0 {
+            if delete_result != 0 {
                 let errno = errno_now();
                 if errno != libc::ENOENT {
-                    return Err(system_from_errno(errno, "删除 reserved_devices 条目"));
+                    return Err(system_from_errno(errno, "删除 reserved_devices 成员条目"));
+                }
+            }
+            let update_result = if current > 1 {
+                let next = current - 1;
+                unsafe {
+                    bpf_map_update_elem(
+                        counts.get(),
+                        (&member_key.device as *const DeviceId).cast::<c_void>(),
+                        (&next as *const u32).cast::<c_void>(),
+                        BPF_ANY,
+                    )
+                }
+            } else {
+                unsafe {
+                    bpf_map_delete_elem(
+                        counts.get(),
+                        (&member_key.device as *const DeviceId).cast::<c_void>(),
+                    )
+                }
+            };
+            if update_result != 0 {
+                let errno = errno_now();
+                if !(current == 1 && errno == libc::ENOENT) {
+                    let present = 1_u8;
+                    let _ = unsafe {
+                        bpf_map_update_elem(
+                            reserved.get(),
+                            (&member_key as *const ReservationKey).cast::<c_void>(),
+                            (&present as *const u8).cast::<c_void>(),
+                            BPF_ANY,
+                        )
+                    };
+                    return Err(system_from_errno(errno, "更新 reserved_device_counts"));
                 }
             }
         }
     }
 
-    let majors = open_pin(K_RESERVED_MAJORS_PIN)?;
-    for (key, _value) in read_entries::<CgroupMajorKey, u8>(majors.get())? {
-        if key.cgroup_id == cgroup_id {
-            let result = unsafe {
-                bpf_map_delete_elem(
-                    majors.get(),
-                    (&key as *const CgroupMajorKey).cast::<c_void>(),
-                )
-            };
-            if result != 0 {
-                let errno = errno_now();
-                if errno != libc::ENOENT {
-                    return Err(system_from_errno(errno, "删除 reserved_majors 条目"));
+    if pin_exists(K_RESERVED_MAJORS_PIN) {
+        let majors = open_pin(K_RESERVED_MAJORS_PIN)?;
+        for (key, _value) in read_entries::<CgroupMajorKey, u8>(majors.get())? {
+            if key.cgroup_id == cgroup_id {
+                let result = unsafe {
+                    bpf_map_delete_elem(
+                        majors.get(),
+                        (&key as *const CgroupMajorKey).cast::<c_void>(),
+                    )
+                };
+                if result != 0 {
+                    let errno = errno_now();
+                    if errno != libc::ENOENT {
+                        return Err(system_from_errno(errno, "删除 reserved_majors 条目"));
+                    }
                 }
             }
         }
@@ -299,16 +464,38 @@ pub fn dump_bpf_maps(output: &mut dyn Write) -> Result<(), SandboxError> {
         let _ = writeln!(output, "    (未加载)");
     } else {
         let reserved = open_pin(K_RESERVED_DEVICES_PIN)?;
-        let entries = read_entries::<DeviceId, u64>(reserved.get())?;
+        let entries = read_entries::<ReservationKey, u8>(reserved.get())?;
         if entries.is_empty() {
             let _ = writeln!(output, "    (无)");
         }
-        for (device, owner) in entries {
-            let _ = writeln!(
-                output,
-                "    {}:{} -> cgroup {}",
-                device.major, device.minor, owner
-            );
+        for (key, value) in entries {
+            if value == 1 {
+                let _ = writeln!(
+                    output,
+                    "    {}:{} -> cgroup {}",
+                    key.device.major, key.device.minor, key.cgroup_id
+                );
+            } else {
+                let _ = writeln!(
+                    output,
+                    "    {}:{} -> invalid member for cgroup {} (value={})",
+                    key.device.major, key.device.minor, key.cgroup_id, value
+                );
+            }
+        }
+    }
+
+    let _ = writeln!(output, "  [reserved_device_counts]");
+    if !pin_exists(K_RESERVED_DEVICE_COUNTS_PIN) {
+        let _ = writeln!(output, "    (未加载)");
+    } else {
+        let counts = open_pin(K_RESERVED_DEVICE_COUNTS_PIN)?;
+        let entries = read_entries::<DeviceId, u32>(counts.get())?;
+        if entries.is_empty() {
+            let _ = writeln!(output, "    (无)");
+        }
+        for (device, count) in entries {
+            let _ = writeln!(output, "    {}:{} -> {}", device.major, device.minor, count);
         }
     }
 

@@ -109,13 +109,23 @@ const volatile struct bpf_config config = {};
 
 // ── BPF maps ───────────────────────────────────────────────────────
 
-// 设备预留表: key=(major,minor) → value=cgroup_id
+// 设备多 owner 预留成员表: key=(device, cgroup_id) → value=1
+// 同一张物理卡可由多个 shared 任务 cgroup 同时成为成员；是否可访问先由
+// reserved_device_counts 判断该卡处于预留状态，再按目标 cgroup 查成员。
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 256);
-    __type(key, struct dev_key);
-    __type(value, __u64);
+    __uint(max_entries, BPF_RESERVED_DEVICES_MAX_ENTRIES);
+    __type(key, struct reservation_key);
+    __type(value, __u8);
 } reserved_devices SEC(".maps");
+
+// 设备预留计数表: key=(major,minor) → value=当前成员 cgroup 数量
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, BPF_RESERVED_DEVICE_COUNTS_MAX_ENTRIES);
+    __type(key, struct dev_key);
+    __type(value, __u32);
+} reserved_device_counts SEC(".maps");
 
 // 预留涉及的 major 集合: key=(cgroup_id, major) → value=1
 // 限制粒度到 major 级别: 沙盒进程只在该 major 内被限制，其他 major 不受影响
@@ -238,7 +248,12 @@ int device_reserve(struct bpf_cgroup_dev_ctx* ctx) {
     const int is_container = my_mnt_ns != config.host_mnt_ns;
 
     struct dev_key exact_key = {.major = ctx->major, .minor = ctx->minor};
-    __u64* owner = bpf_map_lookup_elem(&reserved_devices, &exact_key);
+    int exact_reserved = 0;
+    __u32* reservation_count =
+        bpf_map_lookup_elem(&reserved_device_counts, &exact_key);
+    if (reservation_count) {
+        exact_reserved = nb_reservation_present(*reservation_count);
+    }
     int container_registered = 0;
     int container_owner_matches = 0;
     int host_exact_reserved = 0;
@@ -252,7 +267,20 @@ int device_reserve(struct bpf_cgroup_dev_ctx* ctx) {
         __u64* sandbox = bpf_map_lookup_elem(&container_owner, &my_mnt_ns);
         if (sandbox) {
             container_registered = 1;
-            container_owner_matches = owner && *owner == *sandbox;
+            if (exact_reserved) {
+                struct reservation_key member_key = {
+                    .device = exact_key,
+                    .cgroup_id = *sandbox,
+                };
+                __u8* member = bpf_map_lookup_elem(&reserved_devices, &member_key);
+                const int member_found = member != 0;
+                __u32 member_value = 0;
+                if (member_found) {
+                    member_value = *member;
+                }
+                container_owner_matches =
+                    nb_reservation_matches(exact_reserved, member_found, member_value);
+            }
         }
     } else {
         // 宿主机进程: 旧规则逐字保留。先于任何 root 例外读取凭据，且
@@ -264,8 +292,21 @@ int device_reserve(struct bpf_cgroup_dev_ctx* ctx) {
                                           my_mnt_ns, my_user_ns, euid);
 
         __u64 my_cgid = bpf_get_current_cgroup_id();
-        host_exact_reserved = owner != 0;
-        host_exact_owner_matches = owner && *owner == my_cgid;
+        host_exact_reserved = exact_reserved;
+        if (exact_reserved) {
+            struct reservation_key member_key = {
+                .device = exact_key,
+                .cgroup_id = my_cgid,
+            };
+            __u8* member = bpf_map_lookup_elem(&reserved_devices, &member_key);
+            const int member_found = member != 0;
+            __u32 member_value = 0;
+            if (member_found) {
+                member_value = *member;
+            }
+            host_exact_owner_matches =
+                nb_reservation_matches(exact_reserved, member_found, member_value);
+        }
         struct cg_major_key mk = {.cgid = my_cgid, .major = ctx->major, .__pad = 0};
         __u8* has_major = bpf_map_lookup_elem(&reserved_majors, &mk);
         host_major_reserved = has_major && *has_major;

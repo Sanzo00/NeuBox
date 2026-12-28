@@ -45,7 +45,9 @@ CREATE TABLE tasks (
     effective_timeout_seconds REAL,
     execution_started_at REAL,
     deadline_at REAL,
-    timeout_metadata_version INTEGER NOT NULL DEFAULT 0
+    timeout_metadata_version INTEGER NOT NULL DEFAULT 0,
+    share_mode TEXT NOT NULL DEFAULT 'exclusive'
+        CHECK (share_mode IN ('exclusive', 'shared'))
 );
 CREATE INDEX idx_tasks_user ON tasks(user_id);
 CREATE INDEX idx_tasks_status ON tasks(status);
@@ -367,6 +369,15 @@ fn seed_task(
         .unwrap();
 }
 
+fn set_task_share_mode(connection: &Connection, id: &str, share_mode: &str) {
+    connection
+        .execute(
+            "UPDATE tasks SET share_mode=? WHERE task_id=?",
+            params![share_mode, id],
+        )
+        .unwrap();
+}
+
 fn wait_until(timeout: Duration, condition: impl Fn() -> bool) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -638,6 +649,9 @@ fn create_rejections_recovery_sorting_and_queue_views() {
     assert_eq!(queued[1]["script"], "echo ok");
     assert_eq!(queued[1]["mode"], "script");
     assert_eq!(queued[2]["eta"], 0);
+    for entry in &queued {
+        assert_eq!(entry["share_mode"], "exclusive");
+    }
 
     let (status, filtered) = queue.http(
         "GET",
@@ -653,6 +667,7 @@ fn create_rejections_recovery_sorting_and_queue_views() {
     let (status, result) = queue.http("GET", "/tasks/normal000001", &json!({}), &json!({}), false);
     assert_eq!(status, 200);
     assert_eq!(result["effective_timeout_seconds"], 5.0);
+    assert_eq!(result["share_mode"], "exclusive");
     assert_eq!(result["result"]["returncode"], Value::Null);
     assert!(result.get("kind").is_none());
 
@@ -1249,6 +1264,356 @@ fn idle_timeout_reports_hard_kill_and_cleanup_failures() {
         status["maintenance_errors"]["idle00000002"],
         "idle_hard_kill_failed"
     );
+}
+
+#[test]
+fn shared_tasks_require_hard_timeout_and_expose_share_mode() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(user) = find_non_root_user() else {
+        return;
+    };
+    let _restore = EnvRestore {
+        keys: vec!["NEU_BOX_COMMAND_TIMEOUT".to_string()],
+    };
+    remove_env("NEU_BOX_COMMAND_TIMEOUT");
+    let (_dir, _state, queue) = setup();
+
+    let (status, value) = queue.http(
+        "POST",
+        "/tasks",
+        &json!({}),
+        &json!({
+            "command": "echo shared",
+            "user_id": user,
+            "device_num": 0,
+            "share_mode": "shared"
+        }),
+        false,
+    );
+    assert_eq!(status, 400, "{value}");
+    assert!(value["error"].as_str().unwrap().contains("timeout"));
+
+    let (status, value) = queue.http(
+        "POST",
+        "/tasks",
+        &json!({}),
+        &json!({
+            "command": "echo shared",
+            "user_id": user,
+            "device_num": 0,
+            "share_mode": "shared",
+            "timeout": 0
+        }),
+        false,
+    );
+    assert_eq!(status, 400, "{value}");
+    assert!(value["error"].as_str().unwrap().contains("timeout"));
+
+    let (status, value) = queue.http(
+        "POST",
+        "/tasks",
+        &json!({}),
+        &json!({
+            "command": "echo bad",
+            "user_id": user,
+            "share_mode": "sometimes"
+        }),
+        false,
+    );
+    assert_eq!(status, 400, "{value}");
+    assert!(value["error"].as_str().unwrap().contains("share_mode"));
+
+    let (status, value) = queue.http(
+        "POST",
+        "/tasks",
+        &json!({}),
+        &json!({
+            "command": "echo shared",
+            "user_id": user,
+            "device_num": 1,
+            "timeout": 45,
+            "share_mode": "shared"
+        }),
+        false,
+    );
+    assert_eq!(status, 202, "{value}");
+    assert_eq!(value["share_mode"], "shared");
+    let shared_id = value["task_id"].as_str().unwrap().to_string();
+    let (status, task) = queue.http(
+        "GET",
+        &format!("/tasks/{shared_id}"),
+        &json!({}),
+        &json!({}),
+        false,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(task["share_mode"], "shared");
+    assert_eq!(task["timeout_seconds"], 45.0);
+    assert_eq!(task["effective_timeout_seconds"], 45.0);
+
+    let (status, value) = queue.http(
+        "POST",
+        "/tasks",
+        &json!({}),
+        &json!({
+            "command": "echo exclusive",
+            "user_id": user,
+            "device_num": 1,
+            "timeout": 45
+        }),
+        false,
+    );
+    assert_eq!(status, 202, "{value}");
+    assert_eq!(value["share_mode"], "exclusive");
+    let exclusive_id = value["task_id"].as_str().unwrap().to_string();
+    let (status, task) = queue.http(
+        "GET",
+        &format!("/tasks/{exclusive_id}"),
+        &json!({}),
+        &json!({}),
+        false,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(task["share_mode"], "exclusive");
+}
+
+#[test]
+fn draining_blocks_exclusive_and_shared_device_tasks_but_runs_cpu_only() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (dir, state, queue, db) = setup_paused();
+    drop(queue);
+    let connection = open_db(&db);
+    seed_task(
+        &connection,
+        "head00000001",
+        "worker",
+        "queued",
+        1,
+        1.0,
+        2,
+        &[],
+        None,
+        None,
+        1,
+        &json!({"type":"host"}),
+        None,
+    );
+    seed_task(
+        &connection,
+        "beyond000001",
+        "worker",
+        "queued",
+        0,
+        2.0,
+        1,
+        &[],
+        Some(400.0),
+        Some(400.0),
+        1,
+        &json!({"type":"host"}),
+        None,
+    );
+    seed_task(
+        &connection,
+        "sharedgpu001",
+        "worker",
+        "queued",
+        0,
+        3.0,
+        1,
+        &[],
+        Some(20.0),
+        Some(20.0),
+        1,
+        &json!({"type":"host"}),
+        None,
+    );
+    set_task_share_mode(&connection, "sharedgpu001", "shared");
+    seed_task(
+        &connection,
+        "exclgpu00001",
+        "worker",
+        "queued",
+        0,
+        4.0,
+        1,
+        &[],
+        Some(20.0),
+        Some(20.0),
+        1,
+        &json!({"type":"host"}),
+        None,
+    );
+    seed_task(
+        &connection,
+        "cpulater0001",
+        "worker",
+        "queued",
+        0,
+        5.0,
+        0,
+        &[],
+        None,
+        None,
+        1,
+        &json!({"type":"host"}),
+        None,
+    );
+    drop(connection);
+    *state.free.lock().unwrap() = vec!["0:0".to_string()];
+    let backend: Arc<dyn Backend> = Arc::new(FakeBackend {
+        state: state.clone(),
+    });
+    let queue = Arc::new(Queue::new(&db, &dir.path().join("logs"), backend, true).unwrap());
+    let (status, _) = queue.http("POST", "/maintenance/resume", &json!({}), &json!({}), true);
+    assert_eq!(status, 200);
+    queue.start();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            task_row(&db, "cpulater0001").0 == "completed"
+        }),
+        "CPU-only task did not run while draining"
+    );
+    thread::sleep(Duration::from_millis(120));
+    let creates = state.creates.lock().unwrap().clone();
+    assert!(creates.iter().any(|call| call.0.contains("cpulater0001")));
+    for blocked in [
+        "head00000001",
+        "beyond000001",
+        "sharedgpu001",
+        "exclgpu00001",
+    ] {
+        assert!(
+            creates.iter().all(|call| !call.0.contains(blocked)),
+            "draining scheduled blocked task {blocked}: {creates:?}"
+        );
+    }
+    let window = queue.window_status();
+    assert_eq!(window["draining"], true, "{window}");
+    assert_eq!(window["mode"], "drain", "{window}");
+
+    // Head change lifts drain: cancelling the blocked multi-card head lets the
+    // queue leave drain instead of keeping stale draining state forever.
+    let (status, value) = queue.http(
+        "DELETE",
+        "/tasks/head00000001",
+        &json!({}),
+        &json!({}),
+        false,
+    );
+    assert_eq!(status, 200, "{value}");
+    assert_eq!(value["status"], "cancelled");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            queue.window_status()["draining"] == false
+        }),
+        "head change did not lift drain: {}",
+        queue.window_status()
+    );
+}
+
+#[test]
+fn shared_tasks_share_scheduler_capacity_without_exclusive_overlap() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (dir, state, queue, db) = setup_paused();
+    drop(queue);
+    let connection = open_db(&db);
+    seed_task(
+        &connection,
+        "sharedone001",
+        "worker",
+        "queued",
+        0,
+        1.0,
+        1,
+        &[],
+        Some(30.0),
+        Some(30.0),
+        1,
+        &json!({"type":"host"}),
+        None,
+    );
+    set_task_share_mode(&connection, "sharedone001", "shared");
+    seed_task(
+        &connection,
+        "sharedtwo002",
+        "worker",
+        "queued",
+        0,
+        2.0,
+        1,
+        &[],
+        Some(30.0),
+        Some(30.0),
+        1,
+        &json!({"type":"host"}),
+        None,
+    );
+    set_task_share_mode(&connection, "sharedtwo002", "shared");
+    seed_task(
+        &connection,
+        "exclusive000",
+        "worker",
+        "queued",
+        0,
+        3.0,
+        1,
+        &[],
+        Some(30.0),
+        Some(30.0),
+        1,
+        &json!({"type":"host"}),
+        None,
+    );
+    drop(connection);
+    *state.free.lock().unwrap() = vec!["0:0".to_string()];
+    state.block_runs.store(true, Ordering::SeqCst);
+    let backend: Arc<dyn Backend> = Arc::new(FakeBackend {
+        state: state.clone(),
+    });
+    let queue = Arc::new(Queue::new(&db, &dir.path().join("logs"), backend, true).unwrap());
+    let (status, _) = queue.http("POST", "/maintenance/resume", &json!({}), &json!({}), true);
+    assert_eq!(status, 200);
+    queue.start();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            state
+                .creates
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.0.contains("shared"))
+                .count()
+                == 2
+        }),
+        "both shared tasks should be scheduled on the shared card"
+    );
+    let creates = state.creates.lock().unwrap().clone();
+    for shared_name in ["sharedone001", "sharedtwo002"] {
+        let call = creates
+            .iter()
+            .find(|call| call.0.contains(shared_name))
+            .unwrap();
+        assert_eq!(call.3, vec!["0:0".to_string()]);
+    }
+    assert!(
+        creates.iter().all(|call| !call.0.contains("exclusive000")),
+        "exclusive task must not share a card held by shared tasks: {creates:?}"
+    );
+    assert_eq!(task_row(&db, "exclusive000").0, "queued");
+
+    state.release_blocked_runs.store(true, Ordering::SeqCst);
+    assert!(wait_until(Duration::from_secs(5), || {
+        task_row(&db, "sharedone001").0 == "completed"
+            && task_row(&db, "sharedtwo002").0 == "completed"
+            && task_row(&db, "exclusive000").0 == "completed"
+    }));
+    let creates = state.creates.lock().unwrap().clone();
+    let exclusive = creates
+        .iter()
+        .find(|call| call.0.contains("exclusive000"))
+        .unwrap();
+    assert_eq!(exclusive.3, vec!["0:0".to_string()]);
 }
 
 fn find_non_root_user() -> Option<String> {

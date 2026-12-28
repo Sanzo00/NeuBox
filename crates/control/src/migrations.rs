@@ -82,9 +82,16 @@ const MIGRATIONS: &[Migration] = &[
         filename: "0009_add_task_timeout.sql",
         content: include_bytes!("../migrations/0009_add_task_timeout.sql"),
     },
+    Migration {
+        version: 10,
+        name: "add_task_share_mode",
+        kind: "sql",
+        filename: "0010_add_task_share_mode.sql",
+        content: include_bytes!("../migrations/0010_add_task_share_mode.sql"),
+    },
 ];
 
-pub const LATEST_SCHEMA_VERSION: u32 = 9;
+pub const LATEST_SCHEMA_VERSION: u32 = 10;
 
 pub const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
     (
@@ -118,6 +125,7 @@ pub const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
             "execution_started_at",
             "deadline_at",
             "timeout_metadata_version",
+            "share_mode",
         ],
     ),
     (

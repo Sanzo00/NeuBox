@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::model::{SessionData, TaskData};
+use crate::model::{SessionData, ShareMode, TaskData};
 
 #[derive(Clone)]
 pub(crate) struct Database {
@@ -61,6 +61,11 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<TaskData> {
     let timeout_metadata_version: i64 = row
         .get::<_, Option<i64>>("timeout_metadata_version")?
         .unwrap_or(0);
+    let share_mode = row
+        .get::<_, Option<String>>("share_mode")?
+        .as_deref()
+        .and_then(ShareMode::parse)
+        .unwrap_or(ShareMode::Exclusive);
     Ok(TaskData {
         task_id: row.get::<_, String>("task_id")?,
         user_id: row.get::<_, Option<String>>("user_id")?.unwrap_or_default(),
@@ -70,6 +75,7 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<TaskData> {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "command".to_string()),
         command_argv: parse_argv(row.get::<_, Option<String>>("command_argv")?),
+        share_mode,
         cpu: row.get::<_, Option<i64>>("cpu")?.unwrap_or(0),
         mem: row
             .get::<_, Option<String>>("mem")?
@@ -136,7 +142,7 @@ impl Database {
              started_at, finished_at, device_num, device_ids, est_time, \
              target_spec, priority, command_mode, command_argv, timeout_seconds, \
              effective_timeout_seconds, execution_started_at, deadline_at, \
-             timeout_metadata_version FROM tasks LIMIT 0",
+             timeout_metadata_version, share_mode FROM tasks LIMIT 0",
         )?;
         Ok(Self { path })
     }
@@ -160,8 +166,8 @@ impl Database {
             "INSERT INTO tasks (task_id, user_id, command, status, position, \
              cpu, mem, devices, created_at, device_num, device_ids, target_spec, \
              est_time, priority, command_mode, command_argv, timeout_seconds, \
-             effective_timeout_seconds, timeout_metadata_version) \
-             VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+             effective_timeout_seconds, timeout_metadata_version, share_mode) \
+             VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
             params![
                 task.task_id,
                 task.user_id,
@@ -180,6 +186,7 @@ impl Database {
                 argv_json,
                 task.timeout_seconds,
                 task.effective_timeout_seconds,
+                task.share_mode.as_str(),
             ],
         )?;
         Ok(())

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::idle::{IdleTracker, PHASE_TERMINATING, UtilizationSample};
 use crate::logs;
-use crate::model::{StopReason, TaskData, wall_now};
+use crate::model::{ShareMode, StopReason, TaskData, wall_now};
 use crate::window::{self, PendingView, RunningView};
 use crate::{AllocationGuard, PendingTask, Queue, RunningTask, State};
 
@@ -193,14 +193,22 @@ impl Queue {
         let mut state_guard = self.state.lock().unwrap();
         {
             let state = &mut *state_guard;
+            let head_id = state
+                .pending_high
+                .first()
+                .or_else(|| state.pending_normal.first())
+                .map(|item| item.task.task_id.clone());
+            state.trial_window.sync_head_id(head_id.as_deref());
+            let (shared_used, exclusive_used) = snapshot_occupied(state);
             let head = state
                 .pending_high
                 .first()
                 .or_else(|| state.pending_normal.first());
-            if let Some(head) = head
-                && is_schedulable_task(&head.task, &free)
-            {
-                return PickOutcome::Entry(head.task.task_id.clone());
+            if let Some(head) = head {
+                let available = available_pool(&head.task, &free, &shared_used, &exclusive_used);
+                if is_schedulable_task(&head.task, &available) {
+                    return PickOutcome::Entry(head.task.task_id.clone());
+                }
             }
         }
         let now = self.mono_now();
@@ -223,6 +231,7 @@ impl Queue {
                 device_num: item.task.device_num,
                 timeout: item.task.window_timeout(),
                 enqueue_seq: Some(item.enqueue_seq),
+                shared: item.task.share_mode.is_shared(),
             })
             .collect();
         let margin = self.config.window.margin;
@@ -237,6 +246,7 @@ impl Queue {
                 devices: &item.task.devices,
                 deadline,
                 dispatch_seq: Some(item.dispatch_seq),
+                shared: item.task.share_mode.is_shared(),
             });
         }
         for item in running_acquires.values() {
@@ -244,6 +254,7 @@ impl Queue {
                 devices: &item.devices,
                 deadline: item.scheduled_release_deadline(margin),
                 dispatch_seq: item.dispatch_seq(),
+                shared: false,
             });
         }
         let chosen = trial_window.schedule_pick(
@@ -275,33 +286,40 @@ impl Queue {
             return DispatchOutcome::Deferred;
         };
         let sandbox_name = task.sandbox_name();
-        let devices = if !task.device_ids.is_empty() {
+        let devices = if !task.device_ids.is_empty() || task.device_num > 0 {
             let free = match catch_unwind(AssertUnwindSafe(|| self.backend.free())) {
                 Ok(Ok(value)) => value,
                 Ok(Err(_)) | Err(_) => Vec::new(),
             };
-            if task.device_ids.iter().any(|device| !free.contains(device)) {
-                return DispatchOutcome::Deferred;
-            }
-            task.device_ids.clone()
-        } else if task.device_num > 0 {
-            let free = match catch_unwind(AssertUnwindSafe(|| self.backend.free())) {
-                Ok(Ok(value)) => value,
-                Ok(Err(_)) | Err(_) => Vec::new(),
+            let (shared_used, exclusive_used) = {
+                let state = self.state.lock().unwrap();
+                snapshot_occupied(&state)
             };
-            let Ok(count) = usize::try_from(task.device_num) else {
-                return DispatchOutcome::Deferred;
-            };
-            if free.len() < count {
-                return DispatchOutcome::Deferred;
+            let available = available_pool(&task, &free, &shared_used, &exclusive_used);
+            if !task.device_ids.is_empty() {
+                if task
+                    .device_ids
+                    .iter()
+                    .any(|device| !available.contains(device))
+                {
+                    return DispatchOutcome::Deferred;
+                }
+                task.device_ids.clone()
+            } else {
+                let Ok(count) = usize::try_from(task.device_num) else {
+                    return DispatchOutcome::Deferred;
+                };
+                if available.len() < count {
+                    return DispatchOutcome::Deferred;
+                }
+                let topology = catch_unwind(AssertUnwindSafe(|| self.backend.topology(&available)))
+                    .unwrap_or_default();
+                let selected = window::select_automatic(task.device_num, &available, &topology);
+                if selected.len() < count {
+                    return DispatchOutcome::Deferred;
+                }
+                selected
             }
-            let topology =
-                catch_unwind(AssertUnwindSafe(|| self.backend.topology(&free))).unwrap_or_default();
-            let selected = window::select_automatic(task.device_num, &free, &topology);
-            if selected.len() < count {
-                return DispatchOutcome::Deferred;
-            }
-            selected
         } else {
             Vec::new()
         };
@@ -309,8 +327,13 @@ impl Queue {
         let create_result = {
             let _allocation = AllocationGuard::new(self);
             match catch_unwind(AssertUnwindSafe(|| {
-                self.backend
-                    .create(&sandbox_name, task.cpu, &task.mem, &devices)
+                self.backend.create_with_sharing(
+                    &sandbox_name,
+                    task.cpu,
+                    &task.mem,
+                    &devices,
+                    task.share_mode.is_shared(),
+                )
             })) {
                 Ok(result) => result,
                 Err(payload) => Err(anyhow!("executor create panic: {}", panic_message(payload))),
@@ -1028,22 +1051,107 @@ fn remove_pending_task(state: &mut State, task_id: &str) -> Option<TaskData> {
     None
 }
 
-fn is_schedulable_task(task: &TaskData, free: &[String]) -> bool {
+fn snapshot_occupied(state: &State) -> (HashSet<String>, HashSet<String>) {
+    let mut shared_used = HashSet::new();
+    let mut exclusive_used = HashSet::new();
+    for item in state.running.values() {
+        for device in &item.task.devices {
+            match item.task.share_mode {
+                ShareMode::Shared => {
+                    shared_used.insert(device.clone());
+                }
+                ShareMode::Exclusive => {
+                    exclusive_used.insert(device.clone());
+                }
+            }
+        }
+    }
+    for item in state.running_acquires.values() {
+        for device in &item.devices {
+            exclusive_used.insert(device.clone());
+        }
+    }
+    (shared_used, exclusive_used)
+}
+
+fn device_order_key(device: &str) -> (i64, String) {
+    let minor = device
+        .split(':')
+        .nth(1)
+        .and_then(|part| part.parse::<i64>().ok())
+        .unwrap_or(i64::MAX);
+    (minor, device.to_string())
+}
+
+fn sort_devices(devices: &mut [String]) {
+    devices.sort_by_key(|device| device_order_key(device));
+}
+
+fn exclusive_pool(
+    free: &[String],
+    shared_used: &HashSet<String>,
+    exclusive_used: &HashSet<String>,
+) -> Vec<String> {
+    let mut pool: Vec<String> = free
+        .iter()
+        .filter(|device| !shared_used.contains(*device) && !exclusive_used.contains(*device))
+        .cloned()
+        .collect();
+    sort_devices(&mut pool);
+    pool
+}
+
+fn shared_pool(
+    free: &[String],
+    shared_used: &HashSet<String>,
+    exclusive_used: &HashSet<String>,
+) -> Vec<String> {
+    let mut unique = HashSet::new();
+    for device in free {
+        if !exclusive_used.contains(device) {
+            unique.insert(device.clone());
+        }
+    }
+    for device in shared_used {
+        if !exclusive_used.contains(device) {
+            unique.insert(device.clone());
+        }
+    }
+    let mut pool: Vec<String> = unique.into_iter().collect();
+    sort_devices(&mut pool);
+    pool
+}
+
+fn available_pool(
+    task: &TaskData,
+    free: &[String],
+    shared_used: &HashSet<String>,
+    exclusive_used: &HashSet<String>,
+) -> Vec<String> {
+    match task.share_mode {
+        ShareMode::Shared => shared_pool(free, shared_used, exclusive_used),
+        ShareMode::Exclusive => exclusive_pool(free, shared_used, exclusive_used),
+    }
+}
+
+fn is_schedulable_task(task: &TaskData, available: &[String]) -> bool {
     if !task.device_ids.is_empty() {
         return task
             .device_ids
             .iter()
-            .all(|device| free.iter().any(|candidate| candidate == device));
+            .all(|device| available.iter().any(|candidate| candidate == device));
     }
-    task.device_num <= 0 || free.len() as i64 >= task.device_num
+    task.device_num <= 0 || available.len() as i64 >= task.device_num
 }
 
 fn needs_topology(state: &State, free: &[String]) -> bool {
     if free.is_empty() || state.pending_high.is_empty() {
         return false;
     }
+    let (shared_used, exclusive_used) = snapshot_occupied(state);
     let head = &state.pending_high[0];
-    if is_schedulable_task(&head.task, free) {
+    let head_available = available_pool(&head.task, free, &shared_used, &exclusive_used);
+    if is_schedulable_task(&head.task, &head_available) {
         return false;
     }
     let mut reserved: HashSet<&str> = HashSet::new();
@@ -1059,7 +1167,8 @@ fn needs_topology(state: &State, free: &[String]) -> bool {
         return false;
     }
     for item in &state.pending_normal {
-        if !is_schedulable_task(&item.task, free) {
+        let available = available_pool(&item.task, free, &shared_used, &exclusive_used);
+        if !is_schedulable_task(&item.task, &available) {
             continue;
         }
         if !item.task.device_ids.is_empty()

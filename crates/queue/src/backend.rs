@@ -9,6 +9,19 @@ pub trait Backend: Send + Sync {
     fn topology(&self, devices: &[String]) -> HashMap<String, i64>;
     fn normalize_target(&self, raw: &Value) -> Result<Value>;
     fn create(&self, name: &str, cpu: i64, mem: &str, devices: &[String]) -> Result<()>;
+    /// Create a task sandbox.  Backends that need to distinguish shared-card
+    /// membership may override this; the default preserves legacy behavior.
+    fn create_with_sharing(
+        &self,
+        name: &str,
+        cpu: i64,
+        mem: &str,
+        devices: &[String],
+        shared: bool,
+    ) -> Result<()> {
+        let _ = shared;
+        self.create(name, cpu, mem, devices)
+    }
     fn destroy(&self, name: &str) -> Result<()>;
     fn hard_kill(&self, name: &str) -> Result<()>;
     fn lifecycle_status(&self) -> Value;

@@ -9,9 +9,9 @@
 //! This crate therefore exercises the packaged Rust Worker (and, on the host
 //! release path, the packaged Rust client) against temporary databases:
 //!
-//! * packaged Worker self-check reports the expected SQLite version and schema 9;
-//! * a fresh database migrates to schema 9;
-//! * a seeded v2 database with priorities 0, 1 and 5 migrates to schema 9, keeps
+//! * packaged Worker self-check reports the expected SQLite version and schema 10;
+//! * a fresh database migrates to schema 10;
+//! * a seeded v2 database with priorities 0, 1 and 5 migrates to schema 10, keeps
 //!   every legacy task/sandbox field and identity, and clamps priority 5 to 1;
 //! * re-running the migration is idempotent;
 //! * a migration that fails after `DROP INDEX` rolls back completely, remains a
@@ -98,6 +98,7 @@ const FINAL_COLUMNS: &[(&str, &[&str])] = &[
             "execution_started_at",
             "deadline_at",
             "timeout_metadata_version",
+            "share_mode",
         ],
     ),
     ("sandboxes", &["state", "origins"]),
@@ -331,7 +332,7 @@ pub fn load_migrations(directory: &Path) -> Result<Vec<Migration>> {
             versions
         ));
     }
-    if migrations.is_empty() || migrations.last().map(|item| item.version) != Some(9) {
+    if migrations.is_empty() || migrations.last().map(|item| item.version) != Some(10) {
         return Err(anyhow!(
             "the frozen schema target changed; update the SQLite migration gate (observed migrations: {:?})",
             versions
@@ -450,15 +451,15 @@ fn is_integrity_error(error: &rusqlite::Error) -> bool {
     )
 }
 
-fn assert_schema9(connection: &Connection, migrations: &[Migration]) -> Result<()> {
-    assert_history(connection, migrations, 9)?;
+fn assert_schema10(connection: &Connection, migrations: &[Migration]) -> Result<()> {
+    assert_history(connection, migrations, 10)?;
     let integrity: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if integrity != "ok" {
         return Err(anyhow!("SQLite integrity_check failed: {}", integrity));
     }
     for (table, required) in FINAL_COLUMNS {
         if !table_exists(connection, table)? {
-            return Err(anyhow!("schema 9 is missing table '{}'", table));
+            return Err(anyhow!("schema 10 is missing table '{}'", table));
         }
         let observed = columns(connection, table)?;
         let mut missing: Vec<&str> = required
@@ -469,7 +470,7 @@ fn assert_schema9(connection: &Connection, migrations: &[Migration]) -> Result<(
         missing.sort_unstable();
         if !missing.is_empty() {
             return Err(anyhow!(
-                "schema 9 table '{}' is missing columns {:?}",
+                "schema 10 table '{}' is missing columns {:?}",
                 table,
                 missing
             ));
@@ -477,7 +478,7 @@ fn assert_schema9(connection: &Connection, migrations: &[Migration]) -> Result<(
     }
     let observed_indexes = indexes(connection)?;
     if !observed_indexes.contains("idx_tasks_priority") {
-        return Err(anyhow!("schema 9 is missing idx_tasks_priority"));
+        return Err(anyhow!("schema 10 is missing idx_tasks_priority"));
     }
     let tasks_sql: Option<String> = connection
         .query_row(
@@ -492,7 +493,7 @@ fn assert_schema9(connection: &Connection, migrations: &[Migration]) -> Result<(
     let check_pattern = Regex::new(r"priority\s*>=\s*0\s+and\s+priority\s*<=\s*1")?;
     if !check_pattern.is_match(&collapsed) {
         return Err(anyhow!(
-            "schema 9 tasks.priority does not have the 0..1 CHECK"
+            "schema 10 tasks.priority does not have the 0..1 CHECK"
         ));
     }
 
@@ -512,7 +513,7 @@ fn assert_schema9(connection: &Connection, migrations: &[Migration]) -> Result<(
         Ok(_) => {
             rollback_result?;
             return Err(anyhow!(
-                "schema 9 accepted priority 2 despite the 0..1 CHECK"
+                "schema 10 accepted priority 2 despite the 0..1 CHECK"
             ));
         }
         Err(error) => {
@@ -845,14 +846,14 @@ fn value_equals_latest(value: Option<&Value>, latest: i64) -> bool {
 fn assert_current_status(status: &Map<String, Value>) -> Result<()> {
     let expected = [
         ("state", json!("current")),
-        ("current", json!(9)),
-        ("latest", json!(9)),
+        ("current", json!(10)),
+        ("latest", json!(10)),
         ("pending", json!([])),
     ];
     for (key, wanted) in expected {
         let observed = status.get(key);
         let matches = if key == "current" || key == "latest" {
-            value_equals_latest(observed, 9)
+            value_equals_latest(observed, 10)
         } else {
             observed == Some(&wanted)
         };
@@ -1307,12 +1308,12 @@ fn run_fresh<R: Runner + ?Sized>(
     let status = parse_status(&process)?;
     assert_current_status(&status)?;
     let connection = connect(&database)?;
-    assert_schema9(&connection, migrations)?;
+    assert_schema10(&connection, migrations)?;
     let history = history(&connection)?;
     drop(connection);
     let versions: Vec<i64> = history.iter().map(|row| row.version).collect();
     Ok(json!({
-        "schema": 9,
+        "schema": 10,
         "history_versions": versions,
     }))
 }
@@ -1352,7 +1353,7 @@ fn run_v2_upgrade<R: Runner + ?Sized>(
 
     let (after_tasks, after_sandboxes, after_priorities, history_after_first) = {
         let connection = connect(&database)?;
-        assert_schema9(&connection, migrations)?;
+        assert_schema10(&connection, migrations)?;
         let tasks = legacy_snapshot(&connection, "tasks", LEGACY_TASK_COLUMNS)?;
         let sandboxes = legacy_snapshot(&connection, "sandboxes", LEGACY_SANDBOX_COLUMNS)?;
         let priorities = priorities(&connection)?;
@@ -1388,7 +1389,7 @@ fn run_v2_upgrade<R: Runner + ?Sized>(
     assert_current_status(&parse_status(&process)?)?;
     let (history_after_second, tasks_after_second, priorities_after_second) = {
         let connection = connect(&database)?;
-        assert_schema9(&connection, migrations)?;
+        assert_schema10(&connection, migrations)?;
         let history = history(&connection)?;
         let tasks = legacy_snapshot(&connection, "tasks", LEGACY_TASK_COLUMNS)?;
         let priorities = priorities(&connection)?;
@@ -1407,7 +1408,7 @@ fn run_v2_upgrade<R: Runner + ?Sized>(
     }
 
     Ok(json!({
-        "schema": 9,
+        "schema": 10,
         "priorities": &after_priorities,
         "idempotent": true,
         "preserved_tasks": after_tasks.len(),
@@ -1480,7 +1481,7 @@ fn run_failed_migration_retry<R: Runner + ?Sized>(
     assert_current_status(&parse_status(&process)?)?;
     let (after_tasks, after_sandboxes, after_priorities) = {
         let connection = connect(&database)?;
-        assert_schema9(&connection, migrations)?;
+        assert_schema10(&connection, migrations)?;
         let tasks = legacy_snapshot(&connection, "tasks", LEGACY_TASK_COLUMNS)?;
         let sandboxes = legacy_snapshot(&connection, "sandboxes", LEGACY_SANDBOX_COLUMNS)?;
         let priorities = priorities(&connection)?;
@@ -1510,7 +1511,7 @@ fn run_failed_migration_retry<R: Runner + ?Sized>(
     }
 
     Ok(json!({
-        "schema": 9,
+        "schema": 10,
         "failed_attempt_returncode": failed.returncode,
         "failed_attempt_output": tail_chars(&failure_output, 1000),
         "rolled_back_v2": true,
@@ -2000,8 +2001,8 @@ mod tests {
             }
             let status = json!({
                 "state": "current",
-                "current": 9,
-                "latest": 9,
+                "current": 10,
+                "latest": 10,
                 "pending": [],
             });
             Ok(ProcessResult {
@@ -2145,7 +2146,7 @@ mod tests {
         write_worker_script(
             &bundle,
             "#!/bin/sh\n\
-             printf '%s\\n' '{\"role\":\"worker\",\"maintenance_mode\":\"embedded\",\"schema_version\":9,\"sqlite_version\":\"3.34.1\"}'\n",
+             printf '%s\\n' '{\"role\":\"worker\",\"maintenance_mode\":\"embedded\",\"schema_version\":10,\"sqlite_version\":\"3.34.1\"}'\n",
         )
         .unwrap();
         let error = check_frozen_self_check(&bundle, "3.55.0")
@@ -2165,12 +2166,12 @@ mod tests {
         write_worker_script(
             &bundle,
             "#!/bin/sh\n\
-             printf '%s\\n' '{\"role\":\"worker\",\"maintenance_mode\":\"embedded\",\"schema_version\":9,\"sqlite_version\":\"3.55.0\"}'\n",
+             printf '%s\\n' '{\"role\":\"worker\",\"maintenance_mode\":\"embedded\",\"schema_version\":10,\"sqlite_version\":\"3.55.0\"}'\n",
         )
         .unwrap();
         let payload = check_frozen_self_check(&bundle, "3.55.0").unwrap();
         assert_eq!(payload["sqlite_version"], "3.55.0");
-        assert_eq!(payload["schema_version"], 9);
+        assert_eq!(payload["schema_version"], 10);
     }
 
     #[test]
@@ -2178,12 +2179,12 @@ mod tests {
         let migrations = load_migrations(&default_migrations_dir()).unwrap();
         let report = run_migration_scenarios(&FixtureRunner, &migrations).unwrap();
         assert_eq!(report["runtime"], "fixture");
-        assert_eq!(report["fresh"]["schema"], 9);
+        assert_eq!(report["fresh"]["schema"], 10);
         assert_eq!(
             report["fresh"]["history_versions"],
-            json!([1, 2, 3, 4, 5, 6, 7, 8, 9])
+            json!([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
         );
-        assert_eq!(report["v2_upgrade"]["schema"], 9);
+        assert_eq!(report["v2_upgrade"]["schema"], 10);
         assert_eq!(report["v2_upgrade"]["idempotent"], true);
         assert_eq!(
             report["v2_upgrade"]["priorities"],
@@ -2195,7 +2196,7 @@ mod tests {
         );
         assert_eq!(report["v2_upgrade"]["preserved_tasks"], 3);
         assert_eq!(report["v2_upgrade"]["preserved_sandboxes"], 1);
-        assert_eq!(report["failed_retry"]["schema"], 9);
+        assert_eq!(report["failed_retry"]["schema"], 10);
         assert_eq!(report["failed_retry"]["rolled_back_v2"], true);
         assert_eq!(report["failed_retry"]["retry_recovered"], true);
         assert_ne!(report["failed_retry"]["failed_attempt_returncode"], 0);

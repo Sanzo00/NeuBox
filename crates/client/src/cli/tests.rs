@@ -550,6 +550,7 @@ fn help_completeness_covers_commands_aliases_options_and_env() {
         "--cpu N",
         "--mem N",
         "--priority N",
+        "--share-mode exclusive|shared",
         "--env KEY[=VALUE]",
         "--wait",
         "--timeout DURATION",
@@ -1195,6 +1196,7 @@ fn submit_defaults_priority_timeout_and_validation() {
     let payload = received.lock().unwrap()[0].clone();
     assert_eq!(payload["device_num"], 0);
     assert_eq!(payload["priority"], 1);
+    assert_eq!(payload["share_mode"], "exclusive");
     assert_eq!(payload["timeout"], 90);
     assert_eq!(payload["device_ids"], Value::Null);
     assert!(out.string().contains("priority 1, rank 1"));
@@ -1211,7 +1213,34 @@ fn submit_defaults_priority_timeout_and_validation() {
     let payload = received.lock().unwrap()[0].clone();
     assert_eq!(payload["device_num"], 1);
     assert_eq!(payload["priority"], 0);
+    assert_eq!(payload["share_mode"], "exclusive");
     assert!(payload.get("timeout").is_none());
+
+    received.lock().unwrap().clear();
+    let (mut app, _, err) = test_app(server.url());
+    assert_eq!(
+        run_cli(
+            &mut app,
+            &[
+                "submit",
+                "--device-num",
+                "1",
+                "--timeout",
+                "90s",
+                "--share-mode",
+                "shared",
+                "--",
+                "echo",
+                "hi"
+            ]
+        ),
+        0,
+        "{}",
+        err.string()
+    );
+    let payload = received.lock().unwrap()[0].clone();
+    assert_eq!(payload["share_mode"], "shared");
+    assert_eq!(payload["timeout"], 90);
 
     for args in [
         vec![
@@ -1270,6 +1299,16 @@ fn submit_defaults_priority_timeout_and_validation() {
             "1",
             "--priority",
             "-1",
+            "--",
+            "echo",
+            "hi",
+        ],
+        vec![
+            "submit",
+            "--device-num",
+            "1",
+            "--share-mode",
+            "sometimes",
             "--",
             "echo",
             "hi",

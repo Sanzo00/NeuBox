@@ -8,6 +8,34 @@ pub(crate) fn wall_now() -> f64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ShareMode {
+    #[default]
+    Exclusive,
+    Shared,
+}
+
+impl ShareMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Exclusive => "exclusive",
+            Self::Shared => "shared",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "exclusive" => Some(Self::Exclusive),
+            "shared" => Some(Self::Shared),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_shared(self) -> bool {
+        self == Self::Shared
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StopReason {
     Cancelled,
@@ -30,6 +58,7 @@ pub(crate) struct TaskData {
     pub command: String,
     pub command_mode: String,
     pub command_argv: Option<Vec<String>>,
+    pub share_mode: ShareMode,
     pub cpu: i64,
     pub mem: String,
     pub device_num: i64,
@@ -93,6 +122,7 @@ impl TaskData {
         object.insert("command".into(), json!(self.command));
         object.insert("status".into(), json!(self.status));
         object.insert("mode".into(), json!(mode));
+        object.insert("share_mode".into(), json!(self.share_mode.as_str()));
         object.insert("position".into(), json!(self.position));
         object.insert(
             "queue_position".into(),

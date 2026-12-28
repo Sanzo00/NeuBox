@@ -149,6 +149,15 @@ profile）都要自己补上，否则受管设备集合为空。
 增长只发生在窗口到期时；提前结束、新任务到达或每次派发都不会滑动窗口。上限表示
 "试探窗口宽度"，不承诺单个任务的 FIFO 实际等待上界。
 
+任务提交的 `share_mode`（HTTP 字段 / `submit --share-mode`）默认为 `exclusive`。
+`shared` 任务必须具有生效硬超时（请求 `timeout` 或非 0 的 `NEU_BOX_COMMAND_TIMEOUT`
+节点上限），否则在提交时返回 400。shared 任务可在调度层与其他 shared 任务共用
+共享资源计数，但不能与 exclusive 任务共用同一张物理卡。BPF 使用多 owner 预留
+成员表与独立计数表支持多个 shared cgroup 同卡访问，同时保持独占隔离、容器委托、
+保护池和 major reservation 的既有语义；旧版 pinned map 形状不匹配会要求维护重载。
+排空状态会阻止所有新的 exclusive/shared 设备任务，仅 CPU-only 任务继续调度；
+排空只在队首多卡任务获得设备并启动、队首变化或队列清空后解除。
+
 ## 持续空闲回收（默认启用）
 
 NeuBox 管理的命令任务（Host 或 Docker）只要**实际开始执行**并且持有至少一张分配
@@ -232,8 +241,9 @@ sandbox/task：保护池里的卡仍然出现在遥测里、仍然可被 NeuBox 
 `NEU_BOX_PROTECTED_DEVICES=0,1` 作为两卡示例。
 
 保护状态单独存在 `protected_devices` BPF map（`dev -> 1`），**不写**
-`reserved_devices`，也没有 sentinel owner。普通任务/沙盒释放只删除动态预留，绝不
-删除长期保护。启动时 Worker 先读取实际 `reserved_devices` 与 cgroup 身份，确认
+动态预留表（`reserved_devices` 成员表 / `reserved_device_counts` 计数表），也没有
+sentinel owner。普通任务/沙盒释放只删除自己的动态成员并递减计数，绝不删除长期
+保护。启动时 Worker 先读取实际动态预留成员与 cgroup 身份，确认
 可恢复的 NeuBox 所有者；若保护卡已有沙盒外 FD/外部 busy 作业，启动失败并保持
 维护暂停，不会杀死外部作业。保护生效后还会再检查一次，覆盖 check/attach 竞态。
 无法确认身份时 fail closed。

@@ -10,10 +10,11 @@ use crate::pinned::{
 };
 use crate::policy::{
     BpfConfig, BpfPolicy, CgroupMajorKey, DeviceId, K_MAX_MANAGED_MAJORS, K_MAX_PROTECTED_DEVICES,
-    K_MAX_SHARED_DEVICES, config_from_policy, describe_config_mismatch, normalize_bpf_policy,
-    parse_managed_majors, parse_protected_devices, parse_shared_devices, policy_from_config,
+    K_MAX_SHARED_DEVICES, ReservationKey, config_from_policy, describe_config_mismatch,
+    normalize_bpf_policy, parse_managed_majors, parse_protected_devices, parse_shared_devices,
+    policy_from_config,
 };
-use crate::reservation::validate_reservation_conflicts;
+use crate::reservation::validate_reservation_state;
 use crate::{command_kind, parse_cli, parse_device, parse_memory};
 
 fn config_with(
@@ -754,6 +755,9 @@ fn test_host_identity_abi_and_zero_rejection() {
     assert_eq!(offset_of!(BpfConfig, shared_count), 68);
     assert_eq!(offset_of!(BpfConfig, shared), 72);
     assert_eq!(size_of::<DeviceId>(), 8);
+    assert_eq!(size_of::<ReservationKey>(), 16);
+    assert_eq!(offset_of!(ReservationKey, device), 0);
+    assert_eq!(offset_of!(ReservationKey, cgroup_id), 8);
     assert_eq!(size_of::<CgroupMajorKey>(), 16);
     assert_eq!(offset_of!(CgroupMajorKey, major), 8);
     assert_eq!(offset_of!(CgroupMajorKey, padding), 12);
@@ -787,7 +791,7 @@ fn test_host_identity_abi_and_zero_rejection() {
 }
 
 #[test]
-fn test_reservation_conflicts() {
+fn test_reservation_state_validation() {
     let owner_a = 1001_u64;
     let owner_b = 2002_u64;
     let device_0 = DeviceId {
@@ -798,20 +802,41 @@ fn test_reservation_conflicts() {
         major: 234,
         minor: 1,
     };
-    assert!(validate_reservation_conflicts(owner_b, &[device_0], &[(device_0, owner_a)]).is_err());
-    assert!(validate_reservation_conflicts(owner_b, &[device_1], &[(device_0, owner_a)]).is_ok());
-    assert!(validate_reservation_conflicts(owner_a, &[device_0], &[(device_0, owner_a)]).is_ok());
-    assert!(
-        validate_reservation_conflicts(
-            owner_b,
-            &[DeviceId {
-                major: 195,
-                minor: 0
-            }],
-            &[(device_0, owner_a)]
-        )
-        .is_ok()
-    );
+    let memberships = [
+        (
+            ReservationKey {
+                device: device_0,
+                cgroup_id: owner_a,
+            },
+            1,
+        ),
+        (
+            ReservationKey {
+                device: device_0,
+                cgroup_id: owner_b,
+            },
+            1,
+        ),
+        (
+            ReservationKey {
+                device: device_1,
+                cgroup_id: owner_b,
+            },
+            1,
+        ),
+    ];
+    let counts = [(device_0, 2), (device_1, 1)];
+    assert!(validate_reservation_state(&memberships, &counts).is_ok());
+
+    // Non-canonical membership value is rejected.
+    let mut bad_value = memberships.to_vec();
+    bad_value[0].1 = 2;
+    assert!(validate_reservation_state(&bad_value, &counts).is_err());
+    // Missing counts, zero count, or mismatched count are rejected.
+    assert!(validate_reservation_state(&memberships, &[(device_0, 2)]).is_err());
+    assert!(validate_reservation_state(&memberships, &[(device_0, 0), (device_1, 1)]).is_err());
+    assert!(validate_reservation_state(&memberships, &[(device_0, 1), (device_1, 2)]).is_err());
+    assert!(validate_reservation_state(&[], &[(device_0, 1)]).is_err());
 }
 
 fn mount_identity_ok(mount_read_ok: i32, mnt_ns: u64) -> i32 {

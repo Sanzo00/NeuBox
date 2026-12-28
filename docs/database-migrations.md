@@ -77,6 +77,10 @@ mount namespace 是主键，同时是 BPF `container_owner` map 的 key；
 "恢复运行中任务并重设计时器"的迁移。升级前必须显式运行 `db migrate`，不能直接
 启动新 Worker。
 
+`0010_add_task_share_mode.sql` 给任务增加 `share_mode`（`exclusive` / `shared`，
+带 CHECK 约束），已有记录和旧版本数据默认 `exclusive`。新提交的 `shared` 任务
+必须在队列提交校验时有生效硬超时。当前 schema 版本为 **10**。
+
 Worker 将 SQL 编译到 `crates/control`。新迁移需要同步检查迁移清单、结构校验
 和最新 schema，重新构建后使用 `neubox-sqlite-gate` 校验真实二进制。
 既有迁移的内容和文件名参与历史校验，请勿改写。

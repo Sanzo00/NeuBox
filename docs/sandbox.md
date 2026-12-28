@@ -86,7 +86,7 @@ native CLI 与 BPF 都不认识任何厂商常量：受管范围完全来自这�
 | --- | --- |
 | sandbox cgroup | `/sys/fs/cgroup/sandbox_<name>` |
 | BPF program pin | `/sys/fs/bpf/device_block` |
-| BPF map pins | `/sys/fs/bpf/sandbox_maps/{reserved_devices,reserved_majors,container_owner}` |
+| BPF map pins | `/sys/fs/bpf/sandbox_maps/{reserved_devices,reserved_device_counts,reserved_majors,container_owner,protected_devices}` |
 | 跨进程操作锁 | `/run/neu-box/sandbox.lock` |
 | owner 恢复状态 | `/run/neu-box/sandbox-state/cgroup_id_<name>` |
 
@@ -95,9 +95,11 @@ native CLI 与 BPF 都不认识任何厂商常量：受管范围完全来自这�
 `destroy` 会在删除 cgroup 前再持久化实际 ID。如果中途失败，
 状态会保留供后续 `destroy` 按 owner 重试，避免设备预留静默泄漏。
 
-CLI 只接受完整且 ABI 匹配的 pin 布局，并会校验 program、maps、
-program-map 关系和 root-cgroup attachment；已有 pinned program 的内核
-tag 还必须与随包 `device_block.o` 在当前节点实际加载所得 tag 一致。
+CLI 只接受完整且 ABI 匹配的 pin 布局，并会校验 program、maps 的形状
+（type/key_size/value_size/max_entries）、program-map 关系和 root-cgroup
+attachment；旧版单 owner `reserved_devices` 或缺少
+`reserved_device_counts` 的 pin 会被拒绝并要求维护重载。已有 pinned program
+的内核 tag 还必须与随包 `device_block.o` 在当前节点实际加载所得 tag 一致。
 root attachment mode 必须精确为 `BPF_F_ALLOW_MULTI`，拒绝允许子 cgroup
 覆盖父级程序的挂载方式。部分缺失、同名外来程序、旧版 program，或 cgroup 存在但
 pin 丢失时，CLI 会 fail closed，不自动 detach 或热替换未知程序。
@@ -146,9 +148,13 @@ BPF 判定的受管范围是两份清单的并集语义：
 
 共享只按精确设备号匹配，没有通配。
 
-`reserved_devices` 保存实际设备号的精确预留 owner；
-`reserved_majors` 限制已在某个 major 上获得设备的 sandbox 访问其他
-minor。全部块设备放行。驱动重载导致设备号变化时，已有 map 条目不会自动迁移，
+`reserved_device_counts[(major,minor)]` 保存该设备的动态预留成员数量；
+`reserved_devices[(major,minor,cgroup_id)] = 1` 保存多 owner 成员关系；BPF 先判断
+`count > 0`，再按当前 host cgroup 或容器委托的 sandbox cgroup 查成员。
+`reserved_majors` 限制已在某个 major 上获得设备的 sandbox 访问其他 minor。
+全部块设备放行。旧版单 owner `reserved_devices` pinned map 因
+key/value/max_entries 形状和程序关联不匹配会被明确拒绝复用，必须维护窗口
+`pause` → `setup` 重载。驱动重载导致设备号变化时，已有 map 条目不会自动迁移，
 应先排空任务和 sandbox 并执行 cleanup。
 
 受管范围只决定 BPF 覆盖哪些设备号，**不代表可分配设备**：资源分配仍然是

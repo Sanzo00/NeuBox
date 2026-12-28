@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -93,13 +93,14 @@ pub(crate) struct TaskRecord {
     pub task_id: String,
     pub user_id: String,
     pub status: String,
+    pub share_mode: String,
 }
 
 pub(crate) fn queue_tasks(path: &Path) -> Result<Vec<TaskRecord>> {
     let connection = open_connection(path)?;
     let mut statement = connection
         .prepare(
-            "SELECT task_id, user_id, status FROM tasks \
+            "SELECT task_id, user_id, status, share_mode FROM tasks \
              WHERE status IN ('queued','running')",
         )
         .context("读取任务表失败")?;
@@ -118,10 +119,16 @@ pub(crate) fn queue_tasks(path: &Path) -> Result<Vec<TaskRecord>> {
             .get::<_, Option<String>>(2)
             .context("读取任务状态失败")?
             .unwrap_or_default();
+        let share_mode = row
+            .get::<_, Option<String>>(3)
+            .context("读取任务共享模式失败")?
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "exclusive".to_string());
         result.push(TaskRecord {
             task_id,
             user_id,
             status,
+            share_mode,
         });
     }
     Ok(result)
@@ -218,6 +225,42 @@ pub(crate) fn all_sandbox_devices(path: &Path) -> Result<Vec<String>> {
         }
     }
     Ok(devices)
+}
+
+pub(crate) fn allocated_devices_by_scope(
+    path: &Path,
+) -> Result<(HashSet<String>, HashSet<String>)> {
+    let records = list_sandboxes(path)?;
+    let tasks: HashMap<String, TaskRecord> = queue_tasks(path)?
+        .into_iter()
+        .filter(|task| task.status == "running")
+        .map(|task| (task_sandbox_name(&task.user_id, &task.task_id), task))
+        .collect();
+    let mut exclusive = HashSet::new();
+    let mut shared = HashSet::new();
+    for record in records {
+        if !record.devices_valid {
+            anyhow::bail!("沙盒设备字段不是合法的 JSON 数组");
+        }
+        let is_shared = record
+            .name
+            .as_ref()
+            .and_then(|name| tasks.get(name))
+            .is_some_and(|task| task.share_mode == "shared");
+        for value in record.devices {
+            let device = match value {
+                Value::String(text) => text,
+                Value::Null => continue,
+                other => anyhow::bail!("沙盒设备字段不是字符串: {other}"),
+            };
+            if is_shared {
+                shared.insert(device);
+            } else {
+                exclusive.insert(device);
+            }
+        }
+    }
+    Ok((exclusive, shared))
 }
 
 pub(crate) fn sandboxes_with_device_strings(

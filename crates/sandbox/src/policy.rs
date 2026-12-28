@@ -4,11 +4,24 @@ pub const K_MAX_MANAGED_MAJORS: usize = 16;
 pub const K_MAX_SHARED_DEVICES: usize = 16;
 pub const K_MAX_PROTECTED_DEVICES: usize = 16;
 
+pub const K_MAX_RESERVED_DEVICES: u32 = 1024;
+pub const K_MAX_RESERVED_DEVICE_COUNTS: u32 = 256;
+pub const K_MAX_RESERVED_MAJORS: u32 = 256;
+pub const K_MAX_CONTAINER_OWNERS: u32 = 1024;
+pub const K_MAX_PROTECTED_DEVICES_ENTRIES: u32 = 256;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DeviceId {
     pub major: u32,
     pub minor: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ReservationKey {
+    pub device: DeviceId,
+    pub cgroup_id: u64,
 }
 
 #[repr(C)]
