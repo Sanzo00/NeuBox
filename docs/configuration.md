@@ -20,7 +20,7 @@ Worker 从 `/etc/neu-box/worker.env` 读取配置，读取 `NEU_BOX_*` 变量和
 | `NEU_BOX_AUXILIARY_DEVICES` | 空 | 容器要额外挂载、但**不算卡**的辅助设备节点名（逗号/空白分隔）。默认空（NVIDIA：官方 Container Toolkit 自己注入设备与驱动库）。昇腾节点显式写 `davinci_manager,devmm_svm,hisi_hdc`。它只影响挂载口径，分配口径永远只认 `NEU_BOX_DEVICE_FILTER` |
 | `NEU_BOX_BPF_EXTRA_MAJORS` | `195` | eBPF 额外管控的设备 major（逗号/空白分隔）。见下方「eBPF 受管范围」 |
 | `NEU_BOX_BPF_SHARED_DEVICES` | `195:255` | 精确共享（不隔离）的设备 `major:minor` 清单，无通配。见下方「eBPF 受管范围」 |
-| `NEU_BOX_PROTECTED_DEVICES` | 空/未配置（关闭） | 固定保护卡池的物理 minor（逗号/空白分隔）。新装 profile 示例为 `0,1`；缺失或空值关闭该功能。见下方「保护卡池」 |
+| `NEU_BOX_PROTECTED_DEVICES` | 空/未配置（关闭） | 固定保护卡池的物理 minor（逗号/空白分隔）。新装 profile 使用 `auto`；缺失或空值关闭该功能。见下方「保护卡池」 |
 | `NEU_BOX_SANDBOX_REAPER_INTERVAL` | `30` | Reaper 扫描间隔（秒） |
 | `NEU_BOX_COMMAND_TIMEOUT` | `0` | 可选全节点执行上限（秒）；`0` 表示不设上限。请求自己不设时限时仍受此上限约束 |
 | `NEU_BOX_TASK_IDLE_TIMEOUT` | `900` | 加速卡持续空闲回收的连续空闲上限（秒）；`0` 关闭整个节点策略。默认启用 |
@@ -28,6 +28,7 @@ Worker 从 `/etc/neu-box/worker.env` 读取配置，读取 `NEU_BOX_*` 变量和
 | `NEU_BOX_TASK_IDLE_SAMPLE_INTERVAL` | `30` | 后台新鲜利用率采样间隔（秒），至少 1 秒且不大于空闲上限 |
 | `NEU_BOX_TASK_IDLE_WARNING` | `300` | 到期前多久写任务日志并在任务 API/界面显示倒计时（秒） |
 | `NEU_BOX_TASK_IDLE_UTILIZATION_THRESHOLD` | `1.0` | 低利用率阈值（百分比，0..100）；所有已分配卡都小于等于该值才算空闲 |
+| `NEU_BOX_ADMIN_KEY_FILE` | 未配置 | 该节点的管理密钥文件，缺省拒绝所有在线配置请求 |
 | `NEU_BOX_SCHED_POLICY` | `window` | 节点调度策略，可选 `window`、`fifo`、`preemptive` |
 | `NEU_BOX_SCHED_WINDOW_INITIAL` | `300` | 调度试探窗口初值（秒）；默认 5 分钟 |
 | `NEU_BOX_SCHED_WINDOW_MAX` | `1200` | 试探窗口上限（秒）；默认 20 分钟 |
@@ -149,7 +150,28 @@ profile）都要自己补上，否则受管设备集合为空。
 三种策略都允许纯 CPU 任务绕过等待设备的请求。两种 FIFO 策略保留提交的
 `priority` 字段，调度和排名忽略它。指定设备必须全部可用。正常派发自动选卡时优先同一 NUMA 节点。
 
-### 如何切换
+### 节点配置热更新
+
+在 NeuOps「节点管理」选择一台在线机器，修改设置后点「保存配置」。每次只提交改动的字段。Worker 在数据库路径后追加 `.settings.json`，用原子替换保存覆盖值、版本和保护变更记录，重启后继续使用。该文件首次保存时创建，备份时应与数据库一起保留。未覆盖的字段沿用启动配置，已有数据库无需手工迁移。配置文件仍须有效。点「恢复启动配置」可以撤销该节点的全部覆盖，设备变更仍会等待空闲。
+
+**首次启用**
+
+1. 在维护窗口升级 Worker、配套的原生 sandbox 和 NeuOps。每台机器分别生成随机密钥，例如用 `openssl rand -hex 32`，仅保存在服务账号可读的文件中，建议权限 `0600`。
+2. Worker 的 `worker.env` 设置 `NEU_BOX_ADMIN_KEY_FILE=/etc/neu-box/admin.key`。该文件只有一行密钥，去掉首尾空白后至少 32 字节。
+3. Master 的 `runtime/config/webui.env`（或实际加载的配置文件） 设置 `NEU_BOX_ADMIN_KEYS_FILE=/etc/neu-box/admin-keys.json`。文件是一个 JSON 对象，键与 `nodes.json` 中的 `host:port` 一致，值为对应的密钥字符串。格式示意为 `{"gpu-01:59075":"<替换为该节点的随机密钥>"}`。密钥不要放进节点列表或前端。
+4. 重新加载服务使首次配置生效，确保两台机器时钟误差不超过 60 秒。此后从界面调整策略无需重启。未配密钥时可继续按原流程管理节点和提交任务。移除密钥只会关闭远程入口，若需撤销历史覆盖请先恢复启动配置。
+
+**保存后的行为**
+
+- 策略在调度轮次之间切换。保留原入队顺序和优先级信息，切换本身不终止任务。离开抢占策略时，正在回填的任务转为普通任务。已发出抢占信号时，待回队处理结束后切换。切入抢占策略只标记之后提前派发的任务。
+- 空闲回收默认连续 15 分钟，任务启动预热 10 分钟，采样间隔 30 秒，提前 5 分钟预警，阈值 1%。更新回收参数会清空旧采样，运行中的任务从新采样开始累计，预热仍从执行开始计。关闭对应 `timeout_seconds=0`。修改调度策略不会重置空闲计时。
+- 「默认保护卡」按 NUMA 分组展示物理 minor，可逐卡选择、整组选取、自动选择或关闭。未知拓扑单列。自动模式保存时选定半数卡（向上取整），优先保留已有保护，其次选择可确认空闲的卡。最多 16 张，不能与共享例外冲突。保护限制普通宿主进程直接打开设备，NeuBox 仍可分配这些卡。NUMA 分组只用于选卡，不修改任务的共享模式或 CPU 绑定。
+- 增减保护都先暂停相关卡的新分配，不打断运行中的作业。Worker 在任务释放后及每隔约 15 秒检查沙盒、厂商进程、占用和打开的设备文件。空闲的卡逐张应用，其他卡显示待生效。新增保护后复查，出现竞争则回退重试。无法确认空闲时不强制处理，可重新保存目标取消等待。若持续失败，检查 Worker 日志、采集器和配套 sandbox 版本。
+- 只允许变更保护卡 map 的指定键。管理范围、共享例外、程序或 map 结构的修改仍需维护窗口。升级回旧版前，先恢复启动配置并确认没有待生效的设备。
+
+### 通过配置文件切换
+
+如果已在界面覆盖策略，先恢复启动配置。
 
 在目标节点的维护窗口内执行下列命令。例中将配置文件里的策略设为
 `NEU_BOX_SCHED_POLICY=preemptive`，切回默认时设为 `window`。
@@ -296,8 +318,8 @@ sandbox/task：保护池里的卡仍然出现在遥测里、仍然可被 NeuBox 
 配置值是物理 **minor**，必须唯一、十进制且当前存在；不存在、重复、歧义、非法
 值都会让 Worker 启动失败。保护卡不能同时出现在
 `NEU_BOX_BPF_SHARED_DEVICES`（共享设备在 BPF 早期分支就被放行，保护会被绕过）。
-未配置或显式空值 = 关闭，既有 `worker.env` 不需要改动；两个新装 profile 显式写
-`NEU_BOX_PROTECTED_DEVICES=0,1` 作为两卡示例。
+未配置或显式空值 = 关闭，既有 `worker.env` 不需要改动；两个新装 profile 使用
+`NEU_BOX_PROTECTED_DEVICES=auto`，启动时要求有至少半数可验证空闲卡（向上取整）。
 
 保护状态单独存在 `protected_devices` BPF map（`dev -> 1`），**不写**
 动态预留表（`reserved_devices` 成员表 / `reserved_device_counts` 计数表），也没有
@@ -307,7 +329,7 @@ sentinel owner。普通任务/沙盒释放只删除自己的动态成员并递�
 维护暂停，不会杀死外部作业。保护生效后还会再检查一次，覆盖 check/attach 竞态。
 无法确认身份时 fail closed。
 
-修改这个键只在维护窗口生效：`neubox node pause` → 修改配置 →
+在线调整见[节点配置热更新](#节点配置热更新)。直接编辑启动文件中的这个键只在维护窗口生效：`neubox node pause` → 修改配置 →
 `neubox node setup`。pin 里的 map 内容/程序 tag 不匹配会明确拒绝并要求维护重载，
 不会就地改写。维护窗口里卸载 BPF 后保护自然暂时消失，直到下一次 setup 重新加载。
 这个策略阻止**新**打开，不能撤销已经存在的 FD；发布稳定的最终判定仍以真机验收

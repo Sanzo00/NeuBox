@@ -217,7 +217,9 @@ SH
 
 ## 按节点选择调度策略
 
-管理员在每台机器的 `/etc/neu-box/worker.env` 中设置 `NEU_BOX_SCHED_POLICY`。
+NeuOps 管理员可在「节点管理」选中机器，在线调整调度策略、空闲任务回收时间和按 NUMA 分组的默认保护卡。保护变更会等待相关设备空闲。首次启用需在 Master 和 Worker 配对管理密钥，详见[节点配置热更新](docs/configuration.md#节点配置热更新)。
+
+也可以在每台机器的 `/etc/neu-box/worker.env` 中设置 `NEU_BOX_SCHED_POLICY`。
 未配置时沿用 `window`。通过 `GET /status` 的 `scheduler.policy` 查看实际策略。
 
 | 策略 | 设备任务的启动规则 |

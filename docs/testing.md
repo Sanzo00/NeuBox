@@ -29,6 +29,8 @@ target/debug/neu-box-deployment-tests --self-check
 
 ```bash
 cargo test --locked --offline -p neubox-queue live_
+cargo test --locked --offline -p neubox-integration --test worker live_node_settings
+cargo test --locked --offline -p neubox-worker -p neubox-devices -p neubox-sandbox
 ```
 
 本地使用内置 SQLite 3.51.1 时，队列并发测试偶尔卡在 WAL 连接关闭与重新打开之间。
@@ -36,6 +38,11 @@ cargo test --locked --offline -p neubox-queue live_
 设置 `SQLITE3_LIB_DIR` 和动态库搜索路径后运行
 `cargo test --locked --offline --no-default-features -p neubox-queue`。本地已用 SQLite 3.41.1 验证。
 发布包仍按仓库锁定版本构建。
+
+覆盖策略切换与回队、保存失败、空闲回收重启、等待保护期间的设备调度、签名和管理员权限。
+测试使用假设备和临时数据库，不会挂载 BPF。真机验收需在隔离测试节点检查一张忙卡和一张空闲卡，
+确认忙卡任务未中断、释放后自动生效、普通宿主进程无法新开保护设备且调度任务仍可访问。
+再反向取消保护、恢复启动配置并重启，核对 `/status` 和实际设备访问结果。
 
 ### 调度策略回归
 

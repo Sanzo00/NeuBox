@@ -33,7 +33,7 @@ Neu Box `0.5.0`。Worker 默认监听 `http://<worker-host>:59075`，所有接�
 
 ## 接入前须知
 
-- Worker API 当前没有认证、签名和权限隔离，只能部署在可信内网。
+- 仅下述节点配置接口校验管理签名。其余 Worker API 沿用原有访问限制，仍须部署在可信内网。
 - Worker 服务以 root 运行。`user_id` 是任务的执行身份，不是认证凭据；调用方
   可以指定 Worker 宿主机上任意已存在的用户。
 - 直接调用 Worker 时不传 `node_id`。`node_id` 是 WebUI 转发请求时使用的字段，
@@ -607,7 +607,7 @@ id 既不在队列里也不在运行中 → `404`；`kind` 不是 task/acquire �
 ```
 
 两个计数分别表示可抢占和正在抢占的任务数。节点策略由管理员在
-[配置文件](configuration.md#节点调度策略)选择。所有策略都允许纯 CPU 任务绕过缺卡的队首。
+[配置文件或节点管理页面](configuration.md#节点调度策略)选择。所有策略都允许纯 CPU 任务绕过缺卡的队首。
 
 ### FIFO 与抢占式回填
 
@@ -624,6 +624,32 @@ id 既不在队列里也不在运行中 → `404`；`kind` 不是 task/acquire �
   正在抢占时仍为 `running`。已中断且确认清理成功后，可观察到 `running → queued → running`。
   跟踪方应继续使用相同的 ID 和日志 offset，直到收到终态。重跑从原始命令开始，
   每次执行独立计算时限。任务在同一 Worker 进程中最多因抢占重排一次。
+
+### 在线管理节点配置
+
+首次启用和生效时机见[节点配置热更新](configuration.md#节点配置热更新)。这些路径即使从本机请求也要求签名。
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET | `/admin/config` | 返回 `policy`、`pending_policy`、`idle`、`devices`、`draining`、`protection` |
+| PATCH | `/admin/config` | 部分更新，必须带当前 `protection.revision` 作为顶层 `revision` |
+| POST | `/admin/config/reset` | 传入 `{"revision":当前版本号}` 以恢复启动配置 |
+
+PATCH 示例（时间单位为秒，物理卡号为数字）：
+
+```json
+{"revision":0,"policy":"preemptive","idle":{"timeout_seconds":1800},"protected_devices":[0,1,3]}
+```
+
+`protected_devices` 也接受 `"auto"` 或 `"off"`。`idle` 还接受 `warmup_seconds`、
+`sample_interval_seconds`、`warning_seconds` 和 `utilization_threshold_percent`。
+`protection` 提供 `revision/mode/target/active/pending/error`。成功保存只确认目标已持久化，
+应检查 `pending_policy` 和 `protection.pending` 判断是否完全生效。`GET /status` 也提供保护摘要。
+
+Master 在 `X-NeuBox-Time` 填 Unix 秒，`X-NeuBox-Signature` 填 HMAC-SHA256 的十六进制值。
+签名输入为大写方法、路径、时间戳三行（每行以 LF 结束），再拼接原始请求体字节，GET 请求体为空。
+超出 60 秒、未启用或签名错误返回 403。参数错误或版本冲突返回 400，需重新获取配置再提交。
+签名不提供传输加密。不要将 Worker 直接暴露到公网。
 
 ### 默认 window 策略
 

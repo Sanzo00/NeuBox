@@ -15,6 +15,7 @@ use std::{
 };
 
 pub struct Node {
+    pub admin: crate::admin::Admin,
     pub devices: Arc<Devices>,
     pub isolation: Isolation,
     db: PathBuf,
@@ -38,6 +39,7 @@ impl Node {
             Some(_) => anyhow::bail!("发布构建不支持模拟节点"),
         };
         Ok(Self {
+            admin: crate::admin::Admin::new(db, &devices)?,
             devices,
             isolation,
             db: db.into(),
@@ -123,7 +125,9 @@ impl Backend for Node {
     }
 
     fn destroy(&self, name: &str) -> Result<()> {
-        self.isolation.destroy(name)
+        let result = self.isolation.destroy(name);
+        self.admin.wake();
+        result
     }
 
     fn hard_kill(&self, name: &str) -> Result<()> {
