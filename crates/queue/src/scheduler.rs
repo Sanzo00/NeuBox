@@ -104,21 +104,32 @@ impl Queue {
             .spawn(move || {
                 Queue::scheduler_loop(scheduler_weak);
             });
-        if self.config.idle_policy.enabled {
-            let watchdog_weak = Arc::downgrade(self);
-            let interval = self.config.idle_policy.sample_interval_seconds;
-            let _ = thread::Builder::new()
-                .name("task-idle-watchdog".to_string())
-                .spawn(move || {
-                    loop {
-                        thread::sleep(Duration::from_secs_f64(interval.max(0.001)));
-                        let Some(queue) = watchdog_weak.upgrade() else {
-                            break;
-                        };
+        let weak = Arc::downgrade(self);
+        let _ = thread::Builder::new()
+            .name("task-idle-watchdog".into())
+            .spawn(move || {
+                while let Some(queue) = weak.upgrade() {
+                    let (interval, epoch) = {
+                        let mut state = queue.state.lock().unwrap();
+                        state.watchdog = Some(thread::current());
+                        let idle = &state.idle_policy;
+                        (
+                            if idle.enabled {
+                                idle.sample_interval_seconds
+                            } else {
+                                30.
+                            },
+                            state.idle_epoch,
+                        )
+                    };
+                    drop(queue);
+                    thread::park_timeout(Duration::from_secs_f64(interval));
+                    let Some(queue) = weak.upgrade() else { break };
+                    if queue.state.lock().unwrap().idle_epoch == epoch {
                         queue.run_idle_watchdog_once();
                     }
-                });
-        }
+                }
+            });
     }
 
     fn scheduler_loop(weak: Weak<Self>) {
@@ -163,9 +174,14 @@ impl Queue {
     }
 
     fn pick_round(&self) -> PickOutcome {
-        if self.state.lock().unwrap().paused {
-            return PickOutcome::None;
-        }
+        let policy = {
+            let mut state = self.state.lock().unwrap();
+            state.apply_pending_policy();
+            if state.paused {
+                return PickOutcome::None;
+            }
+            state.policy
+        };
         let needs_probe = {
             let state = self.state.lock().unwrap();
             state
@@ -175,9 +191,9 @@ impl Queue {
                 .any(|item| !item.task.device_ids.is_empty() || item.task.device_num != 0)
         };
         let (free, managed, topology) = if needs_probe {
-            let free = match catch_unwind(AssertUnwindSafe(|| self.backend.free())) {
+            let mut free = match catch_unwind(AssertUnwindSafe(|| self.backend.free())) {
                 Ok(Ok(value)) => value,
-                Ok(Err(_)) | Err(_) if self.config.policy != Policy::Window => {
+                Ok(Err(_)) | Err(_) if policy != Policy::Window => {
                     return fifo::cpu_only(&self.state.lock().unwrap());
                 }
                 Ok(Err(_)) | Err(_) => Vec::new(),
@@ -193,12 +209,16 @@ impl Queue {
             } else {
                 HashMap::new()
             };
+            let state = self.state.lock().unwrap();
+            free.retain(|id| !state.draining.contains(id));
+            let mut managed = managed;
+            managed.retain(|id| !state.draining.contains(id));
             (free, managed, topology)
         } else {
             (Vec::new(), Vec::new(), HashMap::new())
         };
 
-        match self.config.policy {
+        match policy {
             Policy::Window => self.pick_window(free, managed, topology),
             Policy::Fifo | Policy::Preemptive => self.pick_fifo(&free, &managed),
         }
@@ -254,7 +274,7 @@ impl Queue {
                 shared: item.task.share_mode.is_shared(),
             })
             .collect();
-        let margin = self.config.window.margin;
+        let margin = trial_window.config.margin;
         let mut running_views: Vec<RunningView<'_>> =
             Vec::with_capacity(running.len() + running_acquires.len());
         for item in running.values() {
@@ -298,14 +318,17 @@ impl Queue {
         task_id: &str,
         preemptible: bool,
     ) -> DispatchOutcome {
-        let task = {
+        let (task, policy) = {
             let state = self.state.lock().unwrap();
-            state
-                .pending_high
-                .iter()
-                .chain(state.pending_normal.iter())
-                .find(|item| item.task.task_id == task_id)
-                .map(|item| item.task.clone())
+            (
+                state
+                    .pending_high
+                    .iter()
+                    .chain(state.pending_normal.iter())
+                    .find(|item| item.task.task_id == task_id)
+                    .map(|item| item.task.clone()),
+                state.policy,
+            )
         };
         let Some(task) = task else {
             return DispatchOutcome::Deferred;
@@ -314,7 +337,7 @@ impl Queue {
         let devices = if !task.device_ids.is_empty() || task.device_num > 0 {
             let free = match catch_unwind(AssertUnwindSafe(|| self.backend.free())) {
                 Ok(Ok(value)) => value,
-                Ok(Err(_)) | Err(_) if self.config.policy != Policy::Window => {
+                Ok(Err(_)) | Err(_) if policy != Policy::Window => {
                     return DispatchOutcome::Deferred;
                 }
                 Ok(Err(_)) | Err(_) => Vec::new(),
@@ -518,6 +541,7 @@ impl Queue {
             let mut state = self.state.lock().unwrap();
             let State {
                 running,
+                idle_policy,
                 idle_trackers,
                 ..
             } = &mut *state;
@@ -529,10 +553,7 @@ impl Queue {
             running.task.execution_started_mono = Some(mono_start);
             running.task.execution_started_at = Some(wall_start);
             running.task.deadline_at = deadline;
-            if self.config.idle_policy.enabled
-                && !running.task.devices.is_empty()
-                && !task_id.is_empty()
-            {
+            if idle_policy.enabled && !running.task.devices.is_empty() && !task_id.is_empty() {
                 idle_trackers.insert(
                     task_id.to_string(),
                     IdleTracker::new(
@@ -795,7 +816,10 @@ impl Queue {
     }
 
     fn run_idle_watchdog_once(self: &Arc<Self>) -> Option<Value> {
-        let policy = self.config.idle_policy.clone();
+        let (policy, epoch) = {
+            let state = self.state.lock().unwrap();
+            (state.idle_policy.clone(), state.idle_epoch)
+        };
         if !policy.enabled {
             return None;
         }
@@ -825,6 +849,9 @@ impl Queue {
         let mut expired: Vec<(String, IdleGeneration, Value)> = Vec::new();
         {
             let mut state = self.state.lock().unwrap();
+            if epoch != state.idle_epoch {
+                return None;
+            }
             let State {
                 running,
                 idle_trackers,
@@ -987,8 +1014,8 @@ impl Queue {
 
     fn claim_idle_expiry(&self, task_id: &str, generation: &IdleGeneration) -> bool {
         let now = self.mono_now();
-        let policy = &self.config.idle_policy;
         let mut state = self.state.lock().unwrap();
+        let policy = state.idle_policy.clone();
         let State {
             running,
             idle_trackers,
@@ -1129,7 +1156,7 @@ fn remove_pending_task(state: &mut State, task_id: &str) -> Option<PendingTask> 
 
 fn snapshot_occupied(state: &State) -> (HashSet<String>, HashSet<String>) {
     let mut shared_used = HashSet::new();
-    let mut exclusive_used = HashSet::new();
+    let mut exclusive_used: HashSet<String> = state.draining.iter().cloned().collect();
     for item in state.running.values() {
         for device in &item.task.devices {
             match item.task.share_mode {

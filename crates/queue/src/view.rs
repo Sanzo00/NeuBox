@@ -48,15 +48,16 @@ impl Queue {
     pub fn scheduler_status(&self) -> Value {
         let state = self.state.lock().unwrap();
         json!({
-            "policy": self.config.policy.name(),
+            "policy": state.policy.name(),
             "preemptible_tasks": state.running.values().filter(|r| r.preemptible && r.stop_reason.is_none() && !r.executor_finished).count(),
             "preempting_tasks": state.running.values().filter(|r| r.stop_reason == Some(StopReason::Preempted)).count(),
         })
     }
 
     fn insert_running_preemption(&self, value: &mut Value, task_id: &str) {
-        if self.config.policy == Policy::Preemptive
-            && let Some(r) = self.state.lock().unwrap().running.get(task_id)
+        let state = self.state.lock().unwrap();
+        if state.policy == Policy::Preemptive
+            && let Some(r) = state.running.get(task_id)
         {
             value["preemptible"] =
                 json!(r.preemptible && r.stop_reason.is_none() && !r.executor_finished);
@@ -65,8 +66,8 @@ impl Queue {
         }
     }
 
-    fn insert_pending_preemption(&self, value: &mut Value, count: u8) {
-        if self.config.policy == Policy::Preemptive {
+    fn insert_pending_preemption(&self, value: &mut Value, count: u8, policy: Policy) {
+        if policy == Policy::Preemptive {
             value["preemptible"] = json!(false);
             value["preempting"] = json!(false);
             value["preempt_count"] = json!(count);
@@ -114,8 +115,9 @@ impl Queue {
         waiting.extend(waiting_sessions.into_iter().map(WaitingItem::Session));
         // Use the scheduler's actual order even when the wall clock changes.
         let mut fifo = std::collections::HashMap::new();
-        if !self.config.policy.uses_priority() {
-            let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap();
+        let policy = state.policy;
+        if !policy.uses_priority() {
             for item in &state.pending_normal {
                 fifo.insert(
                     item.task.task_id.clone(),
@@ -123,10 +125,11 @@ impl Queue {
                 );
             }
         }
+        drop(state);
         waiting.sort_by(|left, right| {
             let left_key = left.sort_key();
             let right_key = right.sort_key();
-            let priority = if self.config.policy.uses_priority() {
+            let priority = if policy.uses_priority() {
                 left_key.0.cmp(&right_key.0)
             } else {
                 fifo.get(&left_key.2).cmp(&fifo.get(&right_key.2))
@@ -146,11 +149,7 @@ impl Queue {
             let position = (index + 1) as i64;
             let priority = item.priority();
             let rank = ranks
-                .entry(if self.config.policy.uses_priority() {
-                    priority
-                } else {
-                    0
-                })
+                .entry(if policy.uses_priority() { priority } else { 0 })
                 .or_insert(0);
             *rank += 1;
             let queue_position = json!({"priority": priority, "rank": *rank});
@@ -162,7 +161,7 @@ impl Queue {
                     eta += task.est_time;
                     let mut value = task.task_public();
                     if let Some(&(_, count)) = fifo.get(&task.task_id) {
-                        self.insert_pending_preemption(&mut value, count);
+                        self.insert_pending_preemption(&mut value, count, policy);
                     }
                     items.push((value, "task"));
                 }
@@ -243,17 +242,18 @@ impl Queue {
         }
         if task.status == "running" {
             self.insert_running_preemption(&mut result, task_id);
-        } else if task.status == "queued" && !self.config.policy.uses_priority() {
+        } else if task.status == "queued" {
             let state = self.state.lock().unwrap();
-            if let Some((index, item)) = state
-                .pending_normal
-                .iter()
-                .enumerate()
-                .find(|(_, item)| item.task.task_id == task_id)
+            if !state.policy.uses_priority()
+                && let Some((index, item)) = state
+                    .pending_normal
+                    .iter()
+                    .enumerate()
+                    .find(|(_, item)| item.task.task_id == task_id)
             {
                 result["position"] = json!(index + 1);
                 result["queue_position"] = json!({"priority":task.priority, "rank":index+1});
-                self.insert_pending_preemption(&mut result, item.preempt_count);
+                self.insert_pending_preemption(&mut result, item.preempt_count, state.policy);
             }
         }
         Ok(Some(result))
@@ -261,7 +261,7 @@ impl Queue {
 
     pub(crate) fn position(&self, task_id: &str) -> i64 {
         let state = self.state.lock().unwrap();
-        if !self.config.policy.uses_priority() {
+        if !state.policy.uses_priority() {
             return state
                 .pending_normal
                 .iter()
@@ -298,7 +298,7 @@ impl Queue {
 
     pub(crate) fn priority_rank(&self, identifier: &str) -> Option<Value> {
         let state = self.state.lock().unwrap();
-        if !self.config.policy.uses_priority() {
+        if !state.policy.uses_priority() {
             return state
                 .pending_normal
                 .iter()

@@ -815,6 +815,10 @@ fn scheduling_executes_priority_fifo_and_preserves_executor_target() {
     assert_eq!(result["target"], json!({"type":"docker","image":"img:1"}));
     assert_eq!(result["result"]["returncode"], 0);
     assert_eq!(result["status"], "completed");
+    // The result becomes visible before the executor finishes retention cleanup.
+    assert!(wait_until(Duration::from_secs(3), || queue
+        .maintenance_status()["running_tasks"]
+        == 0));
     let (_, maintenance) = queue.http("GET", "/maintenance", &json!({}), &json!({}), false);
     assert_eq!(maintenance["maintenance"]["maintenance_errors"], json!({}));
     assert_eq!(maintenance["maintenance"]["running_tasks"], 0);
@@ -886,7 +890,12 @@ fn blocked_head_window_backfill_and_resume() {
     );
     let (status, _) = queue.http("GET", "/tasks/head00000001", &json!({}), &json!({}), false);
     assert_eq!(status, 200);
-    assert_eq!(state.runs.lock().unwrap().len(), 1);
+    assert!(wait_until(Duration::from_secs(2), || state
+        .runs
+        .lock()
+        .unwrap()
+        .len()
+        == 1));
     assert!(wait_until(Duration::from_secs(2), || {
         let connection = open_db(&db);
         let status: String = connection
@@ -2564,4 +2573,142 @@ fn preemption_uses_execution_time_instead_of_submission_order() {
     assert_eq!(task_view(&queue, "later0000002")["status"], "running");
     state.release_blocked_runs.store(true, Ordering::SeqCst);
     wait_for_task(&queue, "later0000001", "completed");
+}
+
+#[test]
+fn live_settings_switch_order_and_promote_running_borrowers() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, state, q) = policy_queue(
+        "window",
+        &[
+            ("head00000001", 0, 2, &[]),
+            ("later0000001", 1, 1, &["0:0"]),
+        ],
+    );
+    let initial = q.runtime_settings();
+    assert_eq!(initial["idle"]["timeout_seconds"], 900.0);
+    assert_eq!(pending(&q)[0]["task_id"], "later0000001");
+    for invalid in [
+        json!({"policy":"unknown"}),
+        json!({"idle":{"timeout_seconds":2}}),
+    ] {
+        assert!(
+            q.configure(&invalid, vec![], || panic!("invalid settings persisted"))
+                .is_err()
+        );
+    }
+    let fifo = json!({"policy":"fifo","idle":{"timeout_seconds":0}});
+    assert!(
+        q.configure(&fifo, vec![], || anyhow::bail!("write failed"))
+            .is_err()
+    );
+    assert_eq!(q.runtime_settings(), initial);
+    q.configure(&fifo, vec![], || Ok(())).unwrap();
+    assert_eq!(q.runtime_settings()["idle"]["enabled"], false);
+    assert_eq!(pending(&q)[0]["task_id"], "head00000001");
+    q.configure(&json!({}), vec![], || Ok(())).unwrap();
+    assert_eq!(q.runtime_settings(), initial);
+    assert_eq!(pending(&q)[0]["task_id"], "later0000001");
+    q.configure(&json!({"policy":"preemptive"}), vec![], || Ok(()))
+        .unwrap();
+    q.start();
+    wait_for_task(&q, "later0000001", "running");
+    assert_eq!(task_view(&q, "later0000001")["preemptible"], true);
+    q.configure(&fifo, vec![], || Ok(())).unwrap();
+    assert_eq!(q.scheduler_status()["preemptible_tasks"], 0);
+    assert_eq!(task_view(&q, "later0000001")["status"], "running");
+    state.release_blocked_runs.store(true, Ordering::SeqCst);
+    wait_for_task(&q, "later0000001", "completed");
+}
+
+#[test]
+fn live_policy_waits_for_preempted_borrower_to_requeue() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, state, q) = policy_queue(
+        "preemptive",
+        &[
+            ("head00000001", 0, 2, &[]),
+            ("later0000001", 1, 1, &["0:0"]),
+        ],
+    );
+    q.start();
+    wait_for_task(&q, "later0000001", "running");
+    state.hold_preemption.store(true, Ordering::SeqCst);
+    *state.free.lock().unwrap() = vec!["0:1".into()];
+    assert!(wait_until(Duration::from_secs(3), || q.scheduler_status()
+        ["preempting_tasks"]
+        == 1));
+    q.configure(&json!({"policy":"fifo"}), vec![], || Ok(()))
+        .unwrap();
+    assert_eq!(q.runtime_settings()["pending_policy"], "fifo");
+    assert_eq!(q.runtime_settings()["policy"], "preemptive");
+    state.hold_preemption.store(false, Ordering::SeqCst);
+    wait_for_task(&q, "later0000001", "queued");
+    assert!(wait_until(Duration::from_secs(3), || q.scheduler_status()
+        ["policy"]
+        == "fifo"));
+    assert_eq!(pending(&q)[1]["task_id"], "later0000001");
+    q.configure(&json!({"policy":"preemptive"}), vec![], || Ok(()))
+        .unwrap();
+    assert_eq!(pending(&q)[1]["preempt_count"], 1);
+    state.release_blocked_runs.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn live_draining_blocks_device_dispatch_until_confirmed() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for policy in ["window", "fifo", "preemptive"] {
+        let (_dir, state, q) = policy_queue(
+            policy,
+            &[
+                ("head00000001", 0, 1, &["0:0"]),
+                ("cpu000000001", 0, 0, &[]),
+            ],
+        );
+        q.configure(&json!({}), vec!["0:0".into()], || Ok(()))
+            .unwrap();
+        q.start();
+        wait_for_task(&q, "cpu000000001", "running");
+        assert_eq!(task_view(&q, "head00000001")["status"], "queued");
+        state.release_blocked_runs.store(true, Ordering::SeqCst);
+        wait_for_task(&q, "cpu000000001", "completed");
+        assert!(wait_until(Duration::from_secs(3), || q
+            .maintenance_status()["running_tasks"]
+            == 0));
+        assert_eq!(task_view(&q, "head00000001")["status"], "queued");
+        q.configure(&json!({}), vec![], || Ok(())).unwrap();
+        wait_for_task(&q, "head00000001", "completed");
+        assert!(wait_until(Duration::from_secs(3), || q
+            .maintenance_status()["running_tasks"]
+            == 0));
+    }
+}
+
+#[test]
+fn live_idle_watchdog_restarts_for_already_running_tasks() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, state, q) = policy_queue("window", &[("idle00000001", 0, 1, &["0:0"])]);
+    q.configure(&json!({"idle":{"timeout_seconds":0}}), vec![], || Ok(()))
+        .unwrap();
+    state
+        .utilization
+        .lock()
+        .unwrap()
+        .insert("0:0".to_string(), 0.0);
+    q.start();
+    wait_for_task(&q, "idle00000001", "running");
+    assert!(task_view(&q, "idle00000001")["idle_watchdog"].is_null());
+    q.configure(
+        &json!({"idle":{"timeout_seconds":2,"sample_interval_seconds":1,
+        "warmup_seconds":0,"warning_seconds":1}}),
+        vec![],
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(7), || task_view(
+        &q,
+        "idle00000001"
+    )["status"]
+        == "failed"));
+    assert_eq!(state.hard_kills.lock().unwrap().len(), 1);
 }

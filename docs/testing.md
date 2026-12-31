@@ -25,6 +25,18 @@ target/debug/neu-box-deployment-tests --self-check
 - `tools/admin` 的测试使用临时目录和模拟命令。真实迁移前仍须验证备份。
 - `make test-bpf` 在用户态验证共享的设备策略，不会挂载 BPF 程序。
 
+### 节点配置
+
+```bash
+cargo test --locked --offline -p neubox-queue live_
+```
+
+本地使用内置 SQLite 3.51.1 时，队列并发测试偶尔卡在 WAL 连接关闭与重新打开之间。
+在旧版队列也能复现。若遇到该问题，可以使用与 rusqlite 兼容的本地 SQLite 开发库，
+设置 `SQLITE3_LIB_DIR` 和动态库搜索路径后运行
+`cargo test --locked --offline --no-default-features -p neubox-queue`。本地已用 SQLite 3.41.1 验证。
+发布包仍按仓库锁定版本构建。
+
 ### 调度策略回归
 
 在开发机上可单独运行下列测试。队列用临时 SQLite 和模拟设备验证三种策略、

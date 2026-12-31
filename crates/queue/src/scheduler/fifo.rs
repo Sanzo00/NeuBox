@@ -22,7 +22,7 @@ pub(super) fn cpu_only(state: &State) -> PickOutcome {
 impl Queue {
     pub(super) fn pick_fifo(&self, free: &[String], managed: &[String]) -> PickOutcome {
         let mut state = self.state.lock().unwrap();
-        let preemptive = self.config.policy == Policy::Preemptive;
+        let preemptive = state.policy == Policy::Preemptive;
         if preemptive {
             // Do not promote a later borrower while an earlier one is returning.
             if state
